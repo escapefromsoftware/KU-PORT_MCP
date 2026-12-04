@@ -1,0 +1,169 @@
+"""学生便覧・学修便覧(大学の公開サイトの PDF)の一覧・検索。
+
+- 一覧は https://www.kogakuin.ac.jp/student/syllabus_binran/ の年度別ページから PDF のリンクを集める(ログイン不要)。
+- PDF は downloads/handbook/ に保存し、抜き出した文字もページごとに .json で保存して使い回す(1冊の抽出に数秒かかるため)。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import unicodedata
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+from bs4 import BeautifulSoup
+
+from .portal import ROOT, PortalError
+
+BASE = "https://www.kogakuin.ac.jp/student/syllabus_binran/"
+INDEX = BASE + "binran.html"
+CACHE_DIR = ROOT / "downloads" / "handbook"
+USER_AGENT = "Mozilla/5.0 (compatible; KU-PORT-MCP)"
+MAX_PDF_BYTES = 60 * 1024 * 1024
+
+
+def _get(url: str) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+    with urllib.request.urlopen(req, timeout=60) as res:
+        data = res.read(MAX_PDF_BYTES + 1)
+    if len(data) > MAX_PDF_BYTES:
+        raise PortalError(f"ファイルが大きすぎます: {url}")
+    return data
+
+
+async def _get_text(url: str) -> str:
+    try:
+        return (await asyncio.to_thread(_get, url)).decode("utf-8", "replace")
+    except PortalError:
+        raise
+    except Exception as e:
+        raise PortalError(f"大学のサイトに接続できませんでした: {type(e).__name__}: {e}") from e
+
+
+def _norm(text: str) -> str:
+    """検索用に、全角半角をそろえ(NFKC)、空白と改行を除く(PDF の文字は途中で改行や空白が入りやすい)。"""
+    return re.sub(r"\s+", "", unicodedata.normalize("NFKC", text or "")).casefold()
+
+
+def parse_year_pages(html: str) -> dict[int, str]:
+    """便覧一覧ページから、学部の年度別ページの URL(年度 → URL)。"""
+    soup = BeautifulSoup(html, "html.parser")
+    years: dict[int, str] = {}
+    for a in soup.find_all("a", href=True):
+        m = re.fullmatch(r"(\d{4})年度\s*学生便覧・学修便覧", a.get_text(" ", strip=True))
+        if m and "#" not in a["href"]:
+            years.setdefault(int(m.group(1)), urllib.parse.urljoin(INDEX, a["href"]))
+    return years
+
+
+def parse_pdf_links(html: str, page_url: str) -> list[dict]:
+    """年度別ページの PDF リンク。直前の見出し(学部名・「学修便覧」など)を section にする。"""
+    soup = BeautifulSoup(html, "html.parser")
+    items = []
+    for a in soup.find_all("a", href=True):
+        if ".pdf" not in a["href"].lower():
+            continue
+        heading = a.find_previous(["h2", "h3", "h4"])
+        title = re.sub(r"\s*\[[\d.,]+\s*[KM]B\]\s*$", "", a.get_text(" ", strip=True))
+        items.append({
+            "section": heading.get_text(" ", strip=True) if heading else None,
+            "title": title,
+            "url": urllib.parse.urljoin(page_url, a["href"]),
+        })
+    return items
+
+
+async def list_handbooks(year: int | None = None) -> dict:
+    years = parse_year_pages(await _get_text(INDEX))
+    if not years:
+        raise PortalError("学生便覧の一覧ページを読み取れませんでした。大学のサイトの構成が変わった可能性があります。")
+    target = max(years) if year is None else year
+    if target not in years:
+        raise PortalError(f"{target}年度の便覧はありません。ある年度: {', '.join(map(str, sorted(years, reverse=True)))}")
+    page = years[target]
+    return {"year": target, "years": sorted(years, reverse=True), "page": page,
+            "items": parse_pdf_links(await _get_text(page), page)}
+
+
+def label(item: dict) -> str:
+    """便覧の表示名(「見出し/題名」)。この形のまま pick に渡しても選べる。"""
+    return f"{item['section']}/{item['title']}" if item.get("section") else item["title"]
+
+
+def pick(items: list[dict], name: str) -> dict:
+    """title(学科名など)が name に合う PDF を1つ選ぶ。完全一致 → 部分一致の順で、1つに決まらなければエラー。"""
+    key = _norm(name).replace("/", "")
+    if not key:
+        raise PortalError("document(便覧の名前)を指定してください。")
+    exact = [it for it in items if _norm(it["title"]) == key or _norm(label(it)).replace("/", "") == key]
+    if len(exact) == 1:
+        return exact[0]
+    partial = [it for it in items if key in _norm(label(it)).replace("/", "")]
+    if len(partial) == 1:
+        return partial[0]
+    choices = ", ".join(label(it) for it in (partial or items))
+    raise PortalError(f"「{name}」に合う便覧を1つに決められません。候補: {choices}")
+
+
+def _extract(pdf: Path) -> list[str]:
+    from pypdf import PdfReader
+
+    return [page.extract_text() or "" for page in PdfReader(str(pdf)).pages]
+
+
+async def pages_of(item: dict) -> list[str]:
+    """PDF の各ページの文字(保存済みならそれを使う)。"""
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    # 年度が違っても同じファイル名の PDF があるので、URL のパス全体からファイル名を作る
+    path = urllib.parse.urlsplit(item["url"]).path.strip("/")
+    pdf = CACHE_DIR / (re.sub(r"[^\w.-]", "_", path) or "handbook.pdf")
+    cache = pdf.with_suffix(".json")
+    if cache.exists():
+        try:
+            return json.loads(cache.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            cache.unlink(missing_ok=True)  # 壊れていたら作り直す
+    for attempt in range(2):
+        if not pdf.exists():
+            try:
+                data = await asyncio.to_thread(_get, item["url"])
+            except PortalError:
+                raise
+            except Exception as e:
+                raise PortalError(f"便覧の PDF を取得できませんでした: {type(e).__name__}: {e}") from e
+            _write_atomic(pdf, data)
+        try:
+            pages = await asyncio.to_thread(_extract, pdf)
+            break
+        except Exception as e:
+            pdf.unlink(missing_ok=True)  # 途中で切れた PDF などは消して取り直す
+            if attempt == 1:
+                raise PortalError(f"便覧の PDF から文字を抜き出せませんでした: {type(e).__name__}: {e}") from e
+    _write_atomic(cache, json.dumps(pages, ensure_ascii=False).encode("utf-8"))
+    return pages
+
+
+def _write_atomic(path: Path, data: bytes) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(data)
+    tmp.replace(path)
+
+
+def search_pages(pages: list[str], keyword: str, limit: int = 8, width: int = 160) -> list[dict]:
+    """keyword(空白区切りで AND)をすべて含むページと、最初の語の前後の抜粋。
+    語が多く出てくるページほど前に並べる(目次のように語が1回ずつ並ぶだけのページが先に来ないように)。"""
+    terms = [_norm(t) for t in keyword.split() if _norm(t)]
+    hits = []
+    for number, text in enumerate(pages, start=1):
+        flat = _norm(text)
+        if not terms or not all(t in flat for t in terms):
+            continue
+        i = flat.find(terms[0])
+        score = sum(flat.count(t) for t in terms)
+        hits.append({"page": number, "matches": score,
+                     "excerpt": flat[max(0, i - width): i + len(terms[0]) + width]})
+    hits.sort(key=lambda h: (-h["matches"], h["page"]))
+    return hits[:limit]

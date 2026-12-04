@@ -2,5 +2,9 @@ mcp>=2.3,<3
 playwright>=1.65
 python-dotenv>=1.0
 beautifulsoup4>=4.12
+# 図書館の開館カレンダー(iCal)の繰り返し予定の展開
+recurring-ical-events>=3
+# 学生便覧(PDF)の文字の抽出
+pypdf>=5
 # テスト用
 pytest>=8

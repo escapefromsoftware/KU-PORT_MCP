@@ -22,6 +22,58 @@ Ku-Port には API がないため、Playwright で Microsoft Edge（または G
 | `search_syllabus(name?, teacher?, keyword?, year?, term?)` | シラバス検索（履修していない授業も） |
 | `get_vacant_rooms(date?, campus?, building?, floor?, from_time?, to_time?, min_minutes?, include_bookings?)` | 空き教室（教室利用状況）。指定した時間帯に `min_minutes` 分以上連続して空いている教室と、その空き時間帯。`campus`・`building`・`floor` で絞る（絞らないと件数が多い）。休講になった授業の教室は「授業あり」のままになる |
 
+### 授業アンケート・申請・学籍
+
+| ツール | 内容 |
+|---|---|
+| `get_course_evaluations()` | 授業アンケート（成績メニューの授業評価）。回答期間中のもの（回答しないとその学期の成績が見られない）と、結果が公開されているアンケートの授業ごとの回答者数 |
+| `get_course_evaluation_result(course_code, survey?)` | 授業アンケートの集計結果（設問ごとの回答の人数・回答率・教員コメント） |
+| `list_questionnaires()` | 「アンケート回答」にある回答待ちのアンケート |
+| `list_web_applications()` | Web申請で出した申請の状況 |
+| `get_student_profile(include_private?)` | 学籍情報（所属・学年・入学年度・習熟度調査・対面扱いの修得単位数）。住所・電話・保証人・口座・入試情報などは `include_private=True` のときだけ |
+| `get_health_checkup()` | 健康診断の結果と再検査の案内 |
+| `list_student_handbooks(year?)` | 学生便覧・学修便覧（大学の公開サイトの PDF）の一覧 |
+| `read_student_handbook(document, year?, keyword?, page?)` | 便覧の PDF を検索・読む（卒業・進級条件、履修登録、GPA、カリキュラム表など）。PDF と抜き出した文字は `downloads/handbook/` に保存して使い回す |
+| `get_daily_brief(date?, include_buses?)` | 1日のまとめ（その曜日の授業・時間割変更・バスと学習支援の予約・図書館の開館・ICT の停止予定）。授業が八王子と新宿にまたがる日は移動の向きとバスの便も付ける |
+
+### シャトルバス・学習支援センターの予約
+
+| ツール | 内容 |
+|---|---|
+| `get_shuttle_bus(date, direction)` | シャトルバス（八王子→新宿 / 新宿→八王子）の便と残席。照会・予約できるのは3日後まで（有効な定期券があれば7日後まで） |
+| `list_shuttle_bus_bookings(include_cancelled?)` | 自分のバス予約（予約番号・便・状態） |
+| `book_shuttle_bus(date, direction, departure_time, confirm_token?)` | バスを予約（2段階確認）。出発30分前まで、同じ日の同じ行先は1便まで |
+| `cancel_shuttle_bus_booking(reservation_number, confirm_token?)` | バス予約のキャンセル（2段階確認）。出発30分前まで |
+| `get_learning_support_slots(subject, weeks?, only_available?)` | 学習支援センターの予約枠（科目ごと、1〜5週間分。予約可 / 予約不可 / お休み） |
+| `list_learning_support_bookings()` | 自分の学習支援センターの予約 |
+| `get_learning_support_teachers(subject, date, start_time)` | その枠で選べる教員の一覧 |
+| `book_learning_support(subject, date, start_time, teacher, method, question, students?, confirm_token?)` | 個別指導を予約（2段階確認）。`method` は対面 / 遠隔、`question` は質問内容（必須・400字以内）。同じ日時に予約があると予約できない |
+| `cancel_learning_support_booking(date, start_time, confirm_token?)` | 学習支援センターの予約のキャンセル（2段階確認）。受講24時間前まで |
+
+### 工手の泉（図書館・ICT サービス）
+
+| ツール | 内容 |
+|---|---|
+| `search_library(keyword?, title?, author?, publisher?, isbn?, campus?, material?, year_from?, year_to?, sort?, offset?, limit?)` | 蔵書検索（OPAC）。所蔵館・資料種別・出版年で絞り込み |
+| `get_library_book(bibid)` | 資料の詳細と所蔵一覧（所蔵館・配置場所・請求記号・状態・返却予定日・予約人数） |
+| `get_library_status()` | 自分の利用状況（図書館からのお知らせ・借りている資料・予約・複写/貸借/購入依頼） |
+| `request_library_hold(bibid, pickup, phone, holding_no?, note?, confirm_token?)` | 資料の予約依頼（取り置き・他館/倉庫からの取り寄せ。2段階確認）。受け取る館と連絡先電話番号が必要 |
+| `get_library_calendar(campus?, date?, days?)` | 新宿・八王子ライブラリの開館カレンダー（通常開館 / 短縮開館 / 閉館、定期試験期間） |
+| `get_library_news(limit?)` | 図書館からのお知らせ |
+| `get_library_loan_history()` | 自分の貸出履歴 |
+| `search_other_libraries(keyword, offset?, limit?)` | 他大学の図書館の蔵書（CiNii Books） |
+| `search_articles(keyword)` | 論文・資料の横断検索（国立国会図書館サーチ・CiNii など。上位10件と外部の詳細 URL） |
+| `get_library_new_arrivals(limit?)` / `get_library_ranking(limit?)` | 新着資料 / 貸出ランキング |
+| `get_ict_notices(with_body?)` | ICT サービスの「障害＆メンテナンス」「お知らせ」（ネットワーク停止・停電・講習会など） |
+
+**予約・キャンセル・予約依頼は2段階です。** `confirm_token` を付けずに呼ぶと、確定の直前まで進めて内容と `confirm_token` を返すだけです（まだ予約されません）。
+内容を確認して了承したら、同じ引数に `confirm_token` を付けてもう一度呼ぶと確定します（トークンは10分有効・1回限り）。
+確定ボタンを押した後は、エラーになっても自動ではやり直さず（二重予約を防ぐため）、予約照会で結果を確かめます。
+照会で確かめられなかったときは `status: "sent_unverified"` を返します。このときは同じ操作をやり直さず、予約照会・利用状況で確認してください。
+
+蔵書検索・資料の詳細・開館カレンダー・お知らせはログイン不要なので、ブラウザを使わずに取得します（速く、他のクライアントとも競合しません）。
+図書館の**貸出延長**はまだ対応していません（借りている本がある状態の画面をまだ確認できていないため）。
+
 ## 必要なもの
 
 - Windows と Microsoft Edge（既定）または Google Chrome
@@ -131,7 +183,8 @@ command = '<PATH>\.venv\Scripts\python.exe'
 args = ['<PATH>\server.py']
 startup_timeout_sec = 30
 tool_timeout_sec = 120
-# 毎回の承認を省略したい場合のみ(副作用は掲示の既読化と downloads/ への保存だけ)
+# 毎回の承認を省略したい場合のみ。予約・キャンセルのツールも承認なしで動くようになるので、
+# 省略するなら下の [mcp_servers.kuport.tools.<ツール名>] で読み取り系だけ approve にするほうが安全
 # default_tools_approval_mode = "approve"
 
 [mcp_servers.kuport.env]
@@ -188,6 +241,10 @@ Web 版はクラウド上で動くため、PC の中のこのサーバーには�
 - `.env`・`profile*/`（Cookie）・`dumps/`・`fixtures/`（画面の HTML）・`downloads/`（添付ファイル）は個人情報を含むため git 管理外です。共有しないでください。
 - 自分のブラウザで同時に Ku-Port を使うと、どちらかのセッションが切られることがあります（サーバー側は再ログインして1回やり直します）。
 - `read_bulletin` で開いた掲示はポータル上で既読になります。
+- 学籍情報・健康診断は個人情報です。使う LLM サービスに送られるので、必要なときだけ使ってください（学籍情報の住所・保証人・口座などは既定では返しません）。
+- 授業アンケートの回答・Web申請・アンケート回答・履修登録はできません（照会だけ）。
+- 予約・キャンセル・予約依頼は実際にシャトルバスの席・学習支援センターの枠・図書館の資料を押さえる操作です。確認段階の内容をよく見てから確定してください。
+- 学習支援センターの予約の確定とキャンセル、図書館の予約依頼の確定は、実際に送信して試していません（確定の直前の画面までは確認済み）。初めて使うときは、結果を予約照会・利用状況で確かめてください。
 - ポータルの画面が変わると解析が壊れることがあります。`capture.py` で画面を保存して原因を調べられます。
 
 ## 開発
@@ -195,7 +252,12 @@ Web 版はクラウド上で動くため、PC の中のこのサーバーには�
 - `server.py` … MCP サーバー（ツール定義）
 - `kuport/portal.py` … ブラウザ操作（ログイン・画面遷移・HTML 取得）
 - `kuport/parsers.py` … HTML → 構造化データ
+- `kuport/yoyaku.py` … シャトルバス・学習支援センター予約(yoyaku.sc.kogakuin.ac.jp)の操作と解析
+- `kuport/handbook.py` … 学生便覧(大学の公開サイトの PDF)の一覧・文字の抽出・検索
+- `kuport/library.py` … 工手の泉(図書館 OPAC・開館カレンダー・お知らせ、ICT サービスのお知らせ)の操作と解析
 - `capture.py` … 画面 HTML の保存・手動ログイン用ツール
+
+予約サイトと図書館 OPAC は Ku-Port と同じ統合認証(SECIOSS)なので、同じブラウザ・プロファイルのままログインできます(`Portal.open_sso`)。
 
 画面の判別は URL ではなく本文中の画面コード（`[Bsd007]` など）で行い、自動採番の要素 ID（`j_idt…`）には依存しません。
 

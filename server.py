@@ -6,25 +6,100 @@
 
 from __future__ import annotations
 
+import json
+import re
+import secrets
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import date as Date, datetime
+from datetime import date as Date, datetime, timedelta
 from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
+from kuport import handbook
+from kuport import library as lib
 from kuport import parsers
-from kuport.portal import ROOT, Portal
+from kuport.portal import ROOT, LoginRequired, Portal
+from kuport.yoyaku import LSC_METHODS, LSC_NOTE_MAX, Reservations, norm_time, now_jst
 
 portal = Portal()
+yoyaku = Reservations(portal)
+library = lib.Library(portal)
 
 BulletinTab = Literal["全表示", "授業", "時間割変更", "未読", "新着", "重要", "既読", "申込", "フラグつき", "グループ"]
 DAYS = "月火水木金土"
 DOWNLOAD_DIR = ROOT / "downloads"
 # ポータルを読むだけのツールの印(クライアントが承認の要否を判断するのに使う)
 READ_ONLY = ToolAnnotations(readOnlyHint=True, openWorldHint=True)
+# 予約(取り消せる)と取消(元に戻せない)の印
+BOOKING = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=True)
+CANCELLING = ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=False, openWorldHint=True)
+
+BusRoute = Literal["八王子→新宿", "新宿→八王子"]
+Campus = Literal["新宿", "八王子"]
+
+# ------------------------------------------------------------------ 予約・取消の2段階確認
+# 予約・取消のツールは、confirm_token なしで呼ぶと確定直前まで進めて内容と confirm_token を返す。
+# 利用者の了承を得たら、同じ引数に confirm_token を付けて呼び直すと確定する(10分有効・1回限り)。
+CONFIRM_TTL_S = 600
+# confirm_token → (引数のキー, 期限, 確認時に決まった値)。確認時に決まった値(取り消す予約の中身・申し込む所蔵など)は
+# 確定時にそのまま使い、確認から確定までの間に画面が変わっても別の対象を操作しないようにする
+_pending: dict[str, tuple[str, float, Any]] = {}
+
+
+def _confirm_key(kind: str, **args: Any) -> str:
+    return json.dumps([kind, args], ensure_ascii=False, sort_keys=True, default=str)
+
+
+def _issue_token(key: str, pinned: Any = None) -> str:
+    now = time.monotonic()
+    for token in [t for t, (_, exp, _) in _pending.items() if exp < now]:
+        del _pending[token]
+    token = secrets.token_hex(4)
+    _pending[token] = (key, now + CONFIRM_TTL_S, pinned)
+    return token
+
+
+def _redeem_token(token: str, key: str) -> Any:
+    entry = _pending.get(token.strip())
+    if entry is None or entry[1] < time.monotonic() or entry[0] != key:
+        raise ToolError(
+            "confirm_token が無効です(期限切れ・使用済み・引数が確認時と違う、のいずれか)。"
+            "confirm_token なしで呼び直して内容を利用者に確認し、返された confirm_token を付けて同じ引数で呼んでください。"
+        )
+    del _pending[token.strip()]  # 確定に失敗しても使い回させない(状態が変わっている可能性があるため確認からやり直す)
+    return entry[2]
+
+
+def _preview(result: dict, key: str, pinned: Any = None) -> dict:
+    result.pop("_pinned", None)
+    result["confirm_token"] = _issue_token(key, pinned)
+    result["next_step"] = (
+        "まだ確定していません。この内容を利用者に見せて了承を得てから、同じ引数に confirm_token を付けて"
+        f"もう一度呼ぶと確定します(有効 {CONFIRM_TTL_S // 60} 分・1回限り)。"
+    )
+    return result
+
+
+def _parse_date(value: str | None, name: str = "date", required: bool = True) -> Date | None:
+    if value is None or not value.strip():
+        if required:
+            raise ToolError(f"{name} を YYYY-MM-DD の形式で指定してください。")
+        return None
+    try:
+        return datetime.strptime(value.strip().replace("/", "-"), "%Y-%m-%d").date()
+    except ValueError:
+        raise ToolError(f"{name} は YYYY-MM-DD の形式で指定してください。") from None
+
+
+def _parse_time(value: str, name: str) -> str:
+    t = norm_time(value)
+    if t is None:
+        raise ToolError(f"{name} は HH:MM の形式で指定してください(例: 14:30)。")
+    return t
 
 
 @asynccontextmanager
@@ -40,8 +115,14 @@ mcp = MCPServer(
     "kuport",
     instructions=(
         "工学院大学の学生ポータル Ku-Port から、時間割・成績・出欠・掲示(検索・添付含む)・休講/補講・シラバス(検索含む)・空き教室を取得します。"
+        "シャトルバスと学習支援センターの予約(照会・予約・キャンセル)、工手の泉(図書館の蔵書検索・利用状況・予約依頼・開館カレンダー・お知らせ、"
+        "ICT サービスの障害/メンテナンス情報)も扱えます。"
+        "ほかに授業アンケートの集計結果、学籍情報・健康診断、学生便覧(PDF)の検索、1日のまとめ(get_daily_brief)があります。"
+        "学籍情報・健康診断は個人情報なので、利用者が求めたときだけ使ってください。"
         "各ツールは実際にポータルを操作するので、1回あたり数秒〜十数秒かかります。"
         "掲示の本文を読む(read_bulletin)とその掲示はポータル上で既読になります。"
+        "予約・キャンセル・予約依頼のツールは2段階です。confirm_token なしで呼ぶと内容の確認だけを行うので、"
+        "その内容を利用者に見せて了承を得てから confirm_token を付けて呼んでください。利用者の了承なしに confirm_token を付けないこと。"
         "ログインが必要というエラーが出たら、その文面どおりの手順を利用者に伝えてください。"
     ),
     lifespan=lifespan,
@@ -278,6 +359,626 @@ async def get_vacant_rooms(
         "date": day.strftime("%Y-%m-%d"), "window": f"{parsers.format_minutes(start)}-{parsers.format_minutes(end)}",
         "min_minutes": min_minutes, "count": len(rooms), "rooms": rooms,
     }
+
+
+# ------------------------------------------------------------------ シャトルバス予約
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_shuttle_bus(date: str, direction: BusRoute) -> dict[str, Any]:
+    """シャトルバス(八王子キャンパス⇔新宿キャンパス)の、指定日の便と残席を取得する。予約はしない。
+
+    date: YYYY-MM-DD。照会・予約できるのは今日から3日後まで(有効な定期券があれば7日後まで)の出発便で、
+    受付期間は booking_window に返る。direction: 「八王子→新宿」か「新宿→八王子」。
+    予約は book_shuttle_bus に、ここで得た発車時刻(time)を渡す。
+    """
+    day = _parse_date(date)
+    return await yoyaku.bus_services(direction, day)
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def list_shuttle_bus_bookings(include_cancelled: bool = False) -> dict[str, Any]:
+    """自分のシャトルバス予約(予約照会)を取得する。include_cancelled=True でキャンセル済みも含める。
+
+    キャンセルは cancel_shuttle_bus_booking に reservation_number を渡す。
+    """
+    items = [{k: v for k, v in b.items() if not k.startswith("_")} for b in await yoyaku.bus_bookings()]
+    if not include_cancelled:
+        items = [b for b in items if not b["cancelled"]]
+    return {"count": len(items), "bookings": items}
+
+
+@mcp.tool(annotations=BOOKING)
+async def book_shuttle_bus(
+    date: str, direction: BusRoute, departure_time: str, confirm_token: str | None = None
+) -> dict[str, Any]:
+    """シャトルバスの便を予約する(2段階)。
+
+    1回目は confirm_token を付けずに呼ぶ: 最終確認画面まで進め、予約内容と confirm_token を返す(まだ予約されない)。
+    利用者に内容を見せて了承を得たら、同じ引数に confirm_token を付けて呼ぶと確定し、予約番号を返す。
+    date: YYYY-MM-DD / direction: 「八王子→新宿」か「新宿→八王子」/ departure_time: 発車時刻 HH:MM(get_shuttle_bus の time)。
+    予約は出発30分前まで。同じ日の同じ行先は1便しか予約できない(便を変えるには先にキャンセルする)。
+    定期券がなければ運賃は乗車時に係員へ支払う。
+    """
+    day = _parse_date(date)
+    t = _parse_time(departure_time, "departure_time")
+    key = _confirm_key("bus_book", date=day, direction=direction, time=t)
+    if confirm_token:
+        _redeem_token(confirm_token, key)
+        return await yoyaku.bus_book(direction, day, t, commit=True)
+    return _preview(await yoyaku.bus_book(direction, day, t, commit=False), key)
+
+
+@mcp.tool(annotations=CANCELLING)
+async def cancel_shuttle_bus_booking(reservation_number: str, confirm_token: str | None = None) -> dict[str, Any]:
+    """シャトルバスの予約をキャンセルする(2段階。キャンセルは元に戻せない)。
+
+    1回目は confirm_token なしで呼ぶ: 対象の予約内容と confirm_token を返す(まだキャンセルされない)。
+    利用者の了承を得たら、同じ reservation_number に confirm_token を付けて呼ぶと確定する。
+    reservation_number は list_shuttle_bus_bookings の予約番号(例: 1204-abcd)。キャンセルは出発30分前まで。
+    """
+    number = reservation_number.strip()
+    key = _confirm_key("bus_cancel", number=number)
+    if confirm_token:
+        _redeem_token(confirm_token, key)
+        return await yoyaku.bus_cancel(number, commit=True)
+    return _preview(await yoyaku.bus_cancel(number, commit=False), key)
+
+
+# ------------------------------------------------------------------ 学習支援センター予約
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_learning_support_slots(subject: str, weeks: int = 1, only_available: bool = False) -> dict[str, Any]:
+    """学習支援センター(八王子キャンパス、基礎科目の個別指導)の予約枠を取得する。予約はしない。
+
+    subject: 科目名(英語・数学・物理・化学 など。サイトの選択肢から一致するものを選ぶ)。
+    weeks: 明日から何週間分を見るか(1〜5)。各枠の status は 予約可 / 予約不可 / お休み。
+    only_available=True なら予約可の枠だけ返す。教員は book_learning_support を teacher なしで呼ぶと分かる。
+    """
+    if not 1 <= weeks <= 5:
+        raise ToolError("weeks は 1〜5 で指定してください。")
+    data = await yoyaku.lsc_slots(subject, weeks)
+    if only_available:
+        for d in data["days"]:
+            d["slots"] = [s for s in d["slots"] if s["status"] == "予約可"]
+        data["days"] = [d for d in data["days"] if d["slots"]]
+    return data
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def list_learning_support_bookings() -> dict[str, Any]:
+    """自分の学習支援センターの予約(予約照会)を取得する。キャンセルは受講24時間前まで。"""
+    return await yoyaku.lsc_bookings()
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_learning_support_teachers(subject: str, date: str, start_time: str) -> dict[str, Any]:
+    """学習支援センターの指定した枠で選べる教員の一覧(available=False は予約済み)。予約はしない。
+
+    subject: 科目名 / date: YYYY-MM-DD / start_time: 枠の開始時刻 HH:MM(get_learning_support_slots の time)。
+    """
+    day = _parse_date(date)
+    t = _parse_time(start_time, "start_time")
+    return await yoyaku.lsc_teachers(subject, day, t)
+
+
+@mcp.tool(annotations=BOOKING)
+async def book_learning_support(
+    subject: str,
+    date: str,
+    start_time: str,
+    teacher: str,
+    method: Literal["対面", "遠隔"],
+    question: str,
+    students: int = 1,
+    confirm_token: str | None = None,
+) -> dict[str, Any]:
+    """学習支援センターの個別指導を予約する(2段階)。予約できるのは明日以降の「予約可」の枠。
+
+    1回目は confirm_token なしで呼ぶ: 入力画面まで進めて内容と confirm_token を返す(まだ予約されない)。
+    利用者の了承を得たら、1回目とまったく同じ引数に confirm_token を付けて呼ぶと確定する。
+    subject: 科目名 / date: YYYY-MM-DD / start_time: 枠の開始時刻 HH:MM(get_learning_support_slots の time)/
+    teacher: 教員名(get_learning_support_teachers で調べる。姓だけでも1人に決まればよい)/
+    method: 対面(八王子キャンパス)か遠隔(Google Meet)/
+    question: 質問内容(必須、400文字以内。利用者から聞いた内容を書き、作文しないこと)/ students: 指導を受ける人数(1〜5)。
+    大学院入試の個別指導には使えない。同じ日時に予約があるときは予約できない。
+    """
+    day = _parse_date(date)
+    t = _parse_time(start_time, "start_time")
+    q = question.strip()
+    who = teacher.strip()
+    if not who:
+        raise ToolError("teacher(教員名)は必須です。get_learning_support_teachers で調べてください。")
+    if not q:
+        raise ToolError("question(質問内容)は必須です。")
+    if len(q) > LSC_NOTE_MAX:
+        raise ToolError(f"question は {LSC_NOTE_MAX} 文字以内にしてください(現在 {len(q)} 文字)。")
+    if method not in LSC_METHODS:
+        raise ToolError("method は 対面 か 遠隔 です。")
+    if not 1 <= students <= 5:
+        raise ToolError("students は 1〜5 で指定してください。")
+    if day <= now_jst().date():
+        raise ToolError("date には明日以降の日付を指定してください。")
+    key = _confirm_key("lsc_book", subject=subject.strip(), date=day, time=t, teacher=who,
+                       method=method, question=q, students=students)
+    if confirm_token:
+        _redeem_token(confirm_token, key)
+        return await yoyaku.lsc_book(subject, day, t, who, method, q, students, commit=True)
+    return _preview(await yoyaku.lsc_book(subject, day, t, who, method, q, students, commit=False), key)
+
+
+@mcp.tool(annotations=CANCELLING)
+async def cancel_learning_support_booking(
+    date: str, start_time: str, confirm_token: str | None = None
+) -> dict[str, Any]:
+    """学習支援センターの予約をキャンセルする(2段階。キャンセルは元に戻せない)。
+
+    1回目は confirm_token なしで呼ぶ: 対象の予約と confirm_token を返す。利用者の了承後、同じ引数に confirm_token を付けて呼ぶ。
+    date: YYYY-MM-DD / start_time: 開始時刻 HH:MM。キャンセルは受講24時間前まで(過ぎたらセンターへ直接連絡)。
+    確認から確定までの間に、その日時の予約が別の予約に変わっていたら中止する。
+    """
+    day = _parse_date(date)
+    t = _parse_time(start_time, "start_time")
+    key = _confirm_key("lsc_cancel", date=day, time=t)
+    if confirm_token:
+        expected = _redeem_token(confirm_token, key)
+        return await yoyaku.lsc_cancel(day, t, commit=True, expected=expected)
+    result = await yoyaku.lsc_cancel(day, t, commit=False)
+    return _preview(result, key, result.get("_pinned"))
+
+
+# ------------------------------------------------------------------ 工手の泉(図書館・ICT サービス)
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def search_library(
+    keyword: str | None = None,
+    title: str | None = None,
+    author: str | None = None,
+    publisher: str | None = None,
+    isbn: str | None = None,
+    campus: Literal["新宿", "八王子", "倉庫"] | None = None,
+    material: Literal["図書", "雑誌", "視聴覚", "学位論文", "電子ブック"] | None = None,
+    year_from: int | None = None,
+    year_to: int | None = None,
+    sort: Literal["新しい順", "古い順", "タイトル順", "著者名順", "利用度順"] | None = None,
+    offset: int = 0,
+    limit: int = 20,
+) -> dict[str, Any]:
+    """工手の泉(図書館)の蔵書を検索する(OPAC)。
+
+    keyword は全項目のキーワード、title/author/publisher/isbn は項目別。campus は所蔵館、material は資料種別、
+    year_from/year_to は出版年。結果の bibid を get_library_book に渡すと、所蔵館・請求記号・貸出状況が分かる。
+    total が全件数。続きは offset を増やして取る(limit は最大100)。
+    """
+    if not any(v and v.strip() for v in (keyword, title, author, publisher, isbn)):
+        raise ToolError("keyword・title・author・publisher・isbn のどれかを指定してください。")
+    if offset < 0 or not 1 <= limit <= 100:
+        raise ToolError("offset は 0 以上、limit は 1〜100 で指定してください。")
+    params: dict[str, str] = {}
+    for name, value in (("words", keyword), ("title", title), ("auth", author), ("pub", publisher),
+                        ("isbn_issn", isbn)):
+        if value and value.strip():
+            params[name] = value.strip()
+    if campus:
+        params["holar"] = lib.CAMPUS_CODES[campus]
+    if material:
+        params["gcattp"] = lib.MATERIAL_CODES[material]
+    if year_from:
+        params["year"] = str(year_from)
+    if year_to:
+        params["year2"] = str(year_to)
+    if sort:
+        params["sortkey"] = lib.SORT_KEYS[sort]
+    # 1ページの件数はサイトの選択肢(10/20/50/100)から、limit 以上で最小のものにする
+    params["listcnt"] = str(next(n for n in (10, 20, 50, 100) if n >= limit))
+    params["startpos"] = str(offset + 1)
+    data = await library.search(params)
+    data["items"] = data["items"][:limit]
+    # range は実際に返した件数に合わせる(次は offset + 返した件数 から)
+    data["range"] = [offset + 1, offset + len(data["items"])] if data["items"] else None
+    data["has_more"] = offset + len(data["items"]) < data["total"]
+    data["next_offset"] = offset + len(data["items"]) if data["has_more"] else None
+    return data
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_library_book(bibid: str) -> dict[str, Any]:
+    """図書館の資料の詳細と所蔵一覧(所蔵館・配置場所・請求記号・状態・返却予定日・予約人数)を取得する。
+
+    bibid は search_library の bibid(BB/EB で始まる番号)。holdings の status は貸出中なら「貸出中」などサイトの表示、
+    サイト上で空欄のものは「在架(貸出可)の可能性」になる。due は返却予定日。
+    """
+    data = await library.detail(bibid.strip())
+    for h in data["holdings"]:
+        h.pop("_holid", None)
+    return data
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_library_status() -> dict[str, Any]:
+    """自分の図書館の利用状況(図書館からのお知らせ・借りている資料と返却期限・予約・複写/貸借/購入依頼)を取得する。"""
+    return await library.usage()
+
+
+@mcp.tool(annotations=BOOKING)
+async def request_library_hold(
+    bibid: str,
+    pickup: Campus,
+    phone: str,
+    holding_no: str | None = None,
+    note: str = "",
+    confirm_token: str | None = None,
+) -> dict[str, Any]:
+    """図書館の資料の予約(取り置き・取り寄せ)を依頼する(2段階)。
+
+    1回目は confirm_token なしで呼ぶ: 依頼内容確認画面まで進め、内容と confirm_token を返す(まだ申し込まない)。
+    利用者の了承を得たら、同じ引数に confirm_token を付けて呼ぶと申し込む。
+    bibid: get_library_book の資料 / pickup: 受け取る館(新宿・八王子)/
+    phone: 図書館からの連絡先電話番号(必須。利用者に聞いた番号を使い、推測や仮の番号を入れないこと)/
+    holding_no: 所蔵の No.(例 0001)。所蔵が複数(複数巻・複数館)あるときは get_library_book で確かめて指定する。
+    省略時は最初の所蔵で、確認段階で選ばれた所蔵がそのまま申し込まれる / note: 図書館への連絡事項。
+    倉庫資料は取り寄せに数日かかる。申し込んだ予約の取り消しはこのツールではできない(図書館のサイトかカウンターで行う)。
+    """
+    if not phone.strip():
+        raise ToolError("phone(連絡先)は必須です。")
+    key = _confirm_key("lib_hold", bibid=bibid.strip(), pickup=pickup, phone=phone.strip(),
+                       holding=(holding_no or "").strip(), note=note.strip())
+    if confirm_token:
+        pinned = _redeem_token(confirm_token, key)
+        return await library.request_hold(bibid.strip(), pinned, pickup, phone.strip(), note.strip(), commit=True)
+    result = await library.request_hold(
+        bibid.strip(), (holding_no or "").strip() or None, pickup, phone.strip(), note.strip(), commit=False
+    )
+    return _preview(result, key, result.get("_pinned"))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_library_calendar(campus: Campus | None = None, date: str | None = None, days: int = 7) -> dict[str, Any]:
+    """図書館(新宿・八王子ライブラリ)の開館カレンダー。日ごとに 通常開館 / 短縮開館 / 閉館 と、定期試験期間かどうか。
+
+    campus 省略時は両方。date(YYYY-MM-DD、省略時は今日)から days 日分(1〜62)。開館時間そのものは含まない。
+    """
+    if not 1 <= days <= 62:
+        raise ToolError("days は 1〜62 で指定してください。")
+    start = _parse_date(date, required=False) or now_jst().date()
+    campuses = [campus] if campus else list(lib.LIBRARY_CALENDARS)
+    return {c: await lib.library_calendar(c, start, days) for c in campuses}
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_library_news(limit: int = 5) -> dict[str, Any]:
+    """工手の泉(図書館)からのお知らせ(新しい順。件名・リンク・本文の冒頭)。limit は 1〜50。"""
+    if not 1 <= limit <= 50:
+        raise ToolError("limit は 1〜50 で指定してください。")
+    items = lib.parse_news_rss(await lib._http_get(lib.NEWS_RSS))
+    return {"items": items[:limit]}
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_ict_notices(with_body: bool = False) -> dict[str, Any]:
+    """工手の泉(ICT サービス)の「障害＆メンテナンス」と「お知らせ」(ネットワーク停止・停電・講習会など)。
+
+    with_body=True で各項目の本文(停止日時・影響を受けるサービスなど)も取る。
+    """
+    data = lib.parse_ict_top(await lib._http_get(lib.ICT_TOP))
+    if with_body:
+        pages: dict[str, str] = {}
+        for items in data.values():
+            for item in items:
+                page, _, anchor = item["url"].partition("#")
+                if not anchor or not page.startswith(lib.ICT_TOP) or not page.endswith(".html"):
+                    item["body"] = None
+                    continue
+                try:
+                    if page not in pages:
+                        pages[page] = await lib._http_get(page)
+                    item["body"] = (lib.parse_ict_notice(pages[page], anchor) or "")[:1500] or None
+                except ToolError as e:
+                    item["body_error"] = str(e)[:200]  # 1件取れなくても他の項目は返す
+    return data
+
+
+# ------------------------------------------------------------------ 授業アンケート(授業評価)・アンケート・Web申請
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_course_evaluations() -> dict[str, Any]:
+    """授業アンケート(成績メニューの授業評価)の状況を取得する。回答はしない。
+
+    pending: 回答期間中のアンケート(回答しないとその学期の成績が見られないので、あれば利用者に知らせる。
+    回答は Ku-Port の 成績メニュー → 「＞」 → 授業評価回答 で行う)。
+    surveys: 結果が公開されているアンケート(学期)ごとの公開期間・回答期間と、授業ごとの回答者数。
+    授業ごとの集計は get_course_evaluation_result に、courses の code と、その surveys の survey を渡す。
+    """
+    pending = parsers.parse_simple_list(await portal.course_eval_pending())
+    results = parsers.parse_eval_results(await portal.course_eval_results())
+    return {"pending": pending, **results}
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_course_evaluation_result(course_code: str, survey: str | None = None) -> dict[str, Any]:
+    """授業アンケートの集計結果(設問ごとの回答の人数・回答率・教員コメント)を取得する。
+
+    course_code: get_course_evaluations の code(例: A0200986)。
+    survey: アンケート名の一部(例: 3Q、2Q前期)。同じ授業が複数のアンケートにあるときに指定する(省略時は新しいもの)。
+    """
+    if not course_code.strip():
+        raise ToolError("course_code(授業コード)を指定してください。")
+    html, charts = await portal.course_eval_detail(course_code.strip(), (survey or "").strip() or None)
+    data = parsers.parse_eval_detail(html, charts)
+    if not data["questions"]:
+        raise ToolError("集計結果を読み取れませんでした。")
+    return data
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def list_questionnaires() -> dict[str, Any]:
+    """Ku-Port の「アンケート回答」にある回答待ちのアンケートの一覧(授業アンケート以外の大学のアンケート)。回答はしない。"""
+    return parsers.parse_simple_list(await portal.simple_screen("アンケート回答", "Bsc005"))
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def list_web_applications() -> dict[str, Any]:
+    """Ku-Port の Web申請で出した申請の一覧と状況(申請番号・申請書・ステータス・申請日時)。申請はしない。"""
+    return parsers.parse_simple_list(await portal.simple_screen("Web申請状況確認", "Wsc002"))
+
+
+# ------------------------------------------------------------------ 学籍情報・健康診断
+
+# 学籍情報のうち、既定で返してよい見出しと項目(許可したものだけ返す。見出しが増えても個人情報が漏れないように)
+PUBLIC_SECTIONS = {"基本情報", "在籍情報", "習熟度調査", "対面扱い修得単位数"}
+BASIC_FIELDS = {"学籍番号", "学生氏名", "カナ氏名", "英語氏名"}
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_student_profile(include_private: bool = False) -> dict[str, Any]:
+    """学籍情報(学籍番号・氏名・所属学科・学年・入学年度・習熟度調査・対面扱いの修得単位数など)を取得する。
+
+    住所・電話番号・メール・生年月日・保証人・学費引き落とし口座・入試情報などの個人情報は既定では返さない。
+    利用者がそれらを明示的に求めたときだけ include_private=True にする。
+    """
+    sections = parsers.parse_labeled_sections(await portal.simple_screen("学籍情報照会", "Bsb004"))
+    if not include_private:
+        kept = []
+        for sec in sections:
+            if sec["section"] not in PUBLIC_SECTIONS:
+                continue
+            if sec["section"] == "基本情報":
+                sec["fields"] = {k: v for k, v in sec["fields"].items() if k in BASIC_FIELDS}
+                sec["notes"] = []
+            kept.append(sec)
+        sections = kept
+    return {"sections": sections, "private_included": include_private}
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_health_checkup() -> dict[str, Any]:
+    """学校の健康診断の結果(身長・体重・視力・血圧・各検査の所見・再検査の案内・学校医の指示)を取得する。
+    健康に関する個人情報なので、利用者が求めたときだけ呼ぶ。"""
+    sections = parsers.parse_labeled_sections(await portal.simple_screen("健康診断情報照会", "Bsb007"))
+    return {"sections": sections}
+
+
+# ------------------------------------------------------------------ 工手の泉(追加分)
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_library_loan_history() -> dict[str, Any]:
+    """自分の図書館の貸出履歴(貸出日と資料)。読書の履歴は個人情報なので、利用者が求めたときだけ呼ぶ。
+    件数が多いと一部だけになることがあり、そのときは message で知らせる。"""
+    return await library.loan_history()
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def search_other_libraries(keyword: str, offset: int = 0, limit: int = 20) -> dict[str, Any]:
+    """他大学の図書館の蔵書を検索する(NII の CiNii Books 経由)。工手の泉にない本を探すときに使う。
+
+    取り寄せ(学外貸借)や複写の依頼は、図書館のサイトかカウンターで行う。limit は最大100。
+    ここで返る bibid は他大学(CiNii Books)の番号なので、get_library_book や request_library_hold には渡せない。
+    """
+    if not keyword.strip():
+        raise ToolError("keyword を指定してください。")
+    if offset < 0 or not 1 <= limit <= 100:
+        raise ToolError("offset は 0 以上、limit は 1〜100 で指定してください。")
+    params = {"words": keyword.strip(), "listcnt": str(next(n for n in (10, 20, 50, 100) if n >= limit)),
+              "startpos": str(offset + 1)}
+    data = await library.search_other(params)
+    data["items"] = data["items"][:limit]
+    data["range"] = [offset + 1, offset + len(data["items"])] if data["items"] else None
+    data["has_more"] = offset + len(data["items"]) < data["total"]
+    data["next_offset"] = offset + len(data["items"]) if data["has_more"] else None
+    return data
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def search_articles(keyword: str) -> dict[str, Any]:
+    """論文・資料を外部データベース(国立国会図書館サーチ・CiNii など)で横断検索する(工手の泉 OPAC の「論文」タブ)。
+
+    上位10件の書名・書誌と外部サイトの詳細 URL を返す。hits が全ヒット数。数秒〜十数秒かかる。
+    """
+    if not keyword.strip():
+        raise ToolError("keyword を指定してください。")
+    return await library.search_articles(keyword.strip())
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_library_new_arrivals(limit: int = 10) -> dict[str, Any]:
+    """図書館の新着資料(書名・書誌・bibid)。bibid を get_library_book に渡すと所蔵が分かる。limit は 1〜50。"""
+    if not 1 <= limit <= 50:
+        raise ToolError("limit は 1〜50 で指定してください。")
+    items = await library.new_arrivals()
+    return {"items": [{k: v for k, v in it.items() if k not in ("rank", "loans")} for it in items[:limit]]}
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_library_ranking(limit: int = 10) -> dict[str, Any]:
+    """図書館の貸出ランキング(順位・貸出回数・書名・書誌・bibid)。limit は 1〜50。"""
+    if not 1 <= limit <= 50:
+        raise ToolError("limit は 1〜50 で指定してください。")
+    return {"items": (await library.ranking())[:limit]}
+
+
+# ------------------------------------------------------------------ 学生便覧
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def list_student_handbooks(year: int | None = None) -> dict[str, Any]:
+    """学生便覧・学修便覧(大学の公開サイトの PDF)の一覧。学部ごと・学科ごとの便覧や授業日程表など。
+
+    year は入学年度(例: 2026。省略時は最新)。便覧は入学年度のものを見る(進級・卒業条件は入学年度で決まる)。
+    中身は read_student_handbook で読む。
+    """
+    return await handbook.list_handbooks(year)
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def read_student_handbook(
+    document: str, year: int | None = None, keyword: str | None = None, page: int | None = None
+) -> dict[str, Any]:
+    """学生便覧の PDF を検索する・読む(卒業・進級条件、履修登録、GPA、試験、カリキュラム表など)。
+
+    document: list_student_handbooks の title(例: 情報科学科、2026年度授業日程表)か「見出し/題名」。1つに決まる一部でもよい。
+    year: 入学年度。進級・卒業条件は入学年度の便覧で決まるので、利用者の入学年度(get_student_profile の入学年度)を渡す。
+    省略すると最新年度になる。keyword: 空白区切りの語をすべて含むページと抜粋を、語が多いページから返す(例: 卒業 単位)。
+    page: そのページの全文を返す(keyword の結果のページ番号を使う)。page を指定すると keyword は使わない。
+    どちらもなければ1ページ目(目次)を返す。初回は PDF の取得と文字の抽出に数秒〜十数秒かかる。
+    表は文字だけになるので、数値は前後の文脈と合わせて読むこと。
+    """
+    if year is not None and not 2000 <= year <= 2100:
+        raise ToolError("year は入学年度(例: 2026)で指定してください。")
+    listing = await handbook.list_handbooks(year)
+    item = handbook.pick(listing["items"], document)
+    pages = await handbook.pages_of(item)
+    result = {"year": listing["year"], "document": f"{item['section']}/{item['title']}", "url": item["url"],
+              "pages": len(pages)}
+    if not pages:
+        raise ToolError("この PDF からは文字を抜き出せませんでした(画像だけの PDF の可能性があります)。url を直接開いてください。")
+    if page is not None:
+        if not 1 <= page <= len(pages):
+            raise ToolError(f"page は 1〜{len(pages)} で指定してください。")
+        result.update(page=page, text=pages[page - 1][:6000])
+        if len(pages[page - 1]) > 6000:
+            result["truncated"] = True
+    elif keyword and keyword.strip():
+        result["hits"] = handbook.search_pages(pages, keyword)
+        if not result["hits"]:
+            result["message"] = "見つかりませんでした。別の言い方(例: 卒業要件 → 卒業)でも試してください。"
+    else:
+        result.update(page=1, text=pages[0][:6000] if pages else "")
+    return result
+
+
+# ------------------------------------------------------------------ まとめ
+
+
+def _notice_days(item: dict) -> set[Date]:
+    """ICT のお知らせの件名にある日付(「(11/23)」「(9/26-9/27)」「(12/26-28)」など)を、掲載日の年で日付の集合にする。
+    掲載日より半年以上前の月なら翌年の日付とみなす(12月に掲載された 1月の停止予定など)。"""
+    posted = _parse_date(item.get("date"), required=False)
+    if posted is None:
+        return set()
+    days: set[Date] = set()
+    for m in re.finditer(r"(\d{1,2})/(\d{1,2})(?:\s*[-~～]\s*(?:(\d{1,2})/)?(\d{1,2}))?", item.get("title") or ""):
+        m1, d1 = int(m[1]), int(m[2])
+        m2, d2 = (int(m[3]) if m[3] else m1), (int(m[4]) if m[4] else d1)
+        try:
+            year1 = posted.year + (1 if m1 < posted.month - 6 else 0)
+            start = Date(year1, m1, d1)
+            end = Date(year1 + (1 if m2 < m1 else 0), m2, d2)
+        except ValueError:
+            continue
+        if start <= end and (end - start).days <= 62:
+            days.update(start + timedelta(days=i) for i in range((end - start).days + 1))
+    return days
+
+
+def _campus_of(text: str | None) -> str | None:
+    if not text:
+        return None
+    return "八王子" if "八王子" in text else "新宿" if "新宿" in text else None
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_daily_brief(date: str | None = None, include_buses: bool | None = None) -> dict[str, Any]:
+    """指定した日の予定をまとめて取得する: その曜日の授業(時間割表から)・時間割変更の掲示・
+    自分のシャトルバスと学習支援センターの予約・図書館の開館状況・ICT サービスの停止予定。
+
+    date: YYYY-MM-DD(省略時は今日)。時間割表の授業は曜日で選ぶので、祝日・休講・授業日程の変更は
+    class_changes(時間割変更の掲示)や Ku-Port の授業日程で確かめること。
+    授業が八王子と新宿の両方にある日は、移動の向き(campus_moves)と、その向きのシャトルバスの便も付ける
+    (include_buses=True で常に付ける、False で付けない。予約できる3日後(定期券ありは7日後)までの日だけ)。
+    1回で多くの画面を開くので数十秒かかる。
+    """
+    day = _parse_date(date, required=False) or now_jst().date()
+    brief: dict[str, Any] = {"date": day.isoformat(), "weekday": "月火水木金土日"[day.weekday()], "errors": {}}
+
+    async def part(name: str, coro):
+        try:
+            return await coro
+        except LoginRequired:
+            raise  # ログインが要るときは、手順を省略せずにそのまま伝える(残りの画面も開けないため)
+        except Exception as e:
+            brief["errors"][name] = str(e)[:300]
+            return None
+
+    timetable = await part("classes", portal.timetable())
+    classes = []
+    if timetable:
+        data = parsers.parse_timetable(timetable)
+        classes = sorted((c for c in data.get("classes", []) if c.get("day") == brief["weekday"]),
+                         key=lambda c: c.get("period") or 0)
+        brief["term"] = data.get("term")
+    brief["classes"] = [{k: c.get(k) for k in ("period", "name", "room", "campus", "code")} for c in classes]
+    brief["classes_note"] = (
+        f"{brief.get('term') or '今学期'}の時間割表から{brief['weekday']}曜日の授業を選んだもの。"
+        "指定日が別の学期・祝日・授業日程の変更日なら当てはまらない。"
+    )
+
+    changes = await part("class_changes", portal.bulletins("時間割変更"))
+    if changes:
+        listing = parsers.parse_bulletin_list(changes)
+        brief["class_changes"] = [it.get("title") for sec in listing.get("sections", []) for it in sec.get("items", [])][:30]
+
+    bus = await part("bus_bookings", yoyaku.bus_bookings())
+    if bus is not None:
+        brief["bus_bookings"] = [{k: v for k, v in b.items() if not k.startswith("_")} for b in bus
+                                 if b["date"] == day.isoformat() and not b["cancelled"]]
+    lsc = await part("learning_support_bookings", yoyaku.lsc_bookings())
+    if lsc is not None:
+        brief["learning_support_bookings"] = [b for b in lsc.get("bookings", [])
+                                              if b.get("date") == day.isoformat() and not b.get("cancelled")]
+    calendars = {}
+    for campus in lib.LIBRARY_CALENDARS:
+        cal = await part(f"library_{campus}", lib.library_calendar(campus, day, 1))
+        if cal:
+            calendars[campus] = cal[0]["status"] + ("(定期試験期間)" if cal[0]["exam_period"] else "")
+    brief["library"] = calendars
+    ict = await part("ict_notices", lib._http_get(lib.ICT_TOP))
+    if ict:
+        brief["ict_notices"] = [it for items in lib.parse_ict_top(ict).values() for it in items
+                                if day in _notice_days(it)]
+
+    # 授業のキャンパスが途中で変わる日は、移動の向きとバスの便を付ける
+    order = [(c.get("period"), _campus_of(c.get("campus"))) for c in classes if _campus_of(c.get("campus"))]
+    moves = []
+    for (p1, c1), (p2, c2) in zip(order, order[1:]):
+        if c1 != c2 and p1 != p2:
+            moves.append({"after_period": p1, "before_period": p2, "route": f"{c1}→{c2}"})
+    brief["campus_moves"] = moves
+    want = include_buses if include_buses is not None else bool(moves)
+    if want:
+        routes = [m["route"] for m in moves] or ["八王子→新宿", "新宿→八王子"]
+        buses = {}
+        for route in dict.fromkeys(routes):
+            services = await part(f"buses_{route}", yoyaku.bus_services(route, day))
+            if services:
+                buses[route] = [{k: s[k] for k in ("time", "seats", "available")} for s in services["services"]]
+        brief["buses"] = buses
+    if not brief["errors"]:
+        del brief["errors"]
+    return brief
 
 
 if __name__ == "__main__":

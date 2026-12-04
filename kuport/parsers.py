@@ -711,3 +711,185 @@ def free_slots(bookings: list[dict], start: int, end: int, min_minutes: int = 1)
         {"start": format_minutes(s), "end": format_minutes(e), "minutes": e - s}
         for s, e in slots
     ]
+
+
+# ------------------------------------------------------------------ 成績メニューの授業評価(授業アンケート)
+
+NO_DATA_RE = re.compile(r"対象の?データ(?:が存在しません|がありません)")
+
+
+def _accordion_sections(soup: Tag) -> list[tuple[str, Tag]]:
+    """アコーディオン(見出し h3.ui-accordion-header + 中身)を (見出し, 中身) の並びにする。"""
+    result = []
+    for header in soup.select("h3.ui-accordion-header"):
+        content = header.find_next_sibling(class_="ui-accordion-content")
+        if content is not None:
+            result.append((_text(header), content))
+    return result
+
+
+def _datatable_rows(container: Tag) -> list[dict]:
+    """PrimeFaces の表(thead の見出し + tbody の行)を「見出し → 値」の行にする。空の見出しは捨てる。"""
+    rows = []
+    for table in container.select("table"):
+        heads = [_text(th) for th in table.select("thead th")]
+        if not heads:
+            continue
+        for tr in table.select("tbody tr"):
+            tds = tr.find_all("td", recursive=False)
+            if len(tds) < 2:
+                continue  # 「対象データがありません。」の行など
+            row = {h: _text(td) for h, td in zip(heads, tds) if h}
+            if any(row.values()):
+                rows.append(row)
+    return rows
+
+
+def parse_simple_list(html: str) -> dict:
+    """授業評価回答(Kmd011)・アンケート回答(Bsc005)・Web申請状況(Wsc002)のような一覧画面。
+    データがある状態の画面はまだ見ていないので、表は見出しと値をそのまま返す。"""
+    soup = _soup(html)
+    form = soup.find(id="funcForm") or soup
+    rows = _datatable_rows(form)
+    for _, content in _accordion_sections(form):
+        for row in _datatable_rows(content):
+            if row not in rows:
+                rows.append(row)
+    empty = not rows
+    links = [_text(a) for a in form.select("tbody a") if _text(a)]
+    result = {"empty": empty, "count": len(rows), "rows": rows, "links": links[:50]}
+    if empty and not NO_DATA_RE.search(form.get_text(" ")):
+        result["note"] = "一覧を読み取れませんでした(データなしの表示もありません)。画面の作りが想定と違う可能性があります。"
+    return result
+
+
+def parse_eval_results(html: str) -> dict:
+    """授業評価結果照会(Kmd012)の一覧。アンケート(学期)ごとに公開期間・回答期間と、授業ごとの回答者数。"""
+    soup = _soup(html)
+    surveys = []
+    for title, content in _accordion_sections(soup):
+        period = _text(content)
+        stamp = r"(\d{4}/\d{2}/\d{2}\(.\)\s*\d{2}:\d{2}\s*～\s*\d{4}/\d{2}/\d{2}\(.\)\s*\d{2}:\d{2})"
+        public = re.search(r"公開期間\s*[:：]\s*" + stamp, period)
+        answer = re.search(r"回答期間\s*[:：]\s*" + stamp, period)
+        courses = []
+        for tr in content.select("tbody tr"):
+            tds = tr.find_all("td", recursive=False)
+            if len(tds) < 4:
+                continue
+            label = _text(tds[0])
+            m = re.match(r"([A-Z]\d{7})\s+(.*)", label)
+            courses.append({
+                "code": m[1] if m else None,
+                "name": m[2] if m else label,
+                "schedule": _text(tds[1]),
+                "teachers": _text(tds[2]),
+                "respondents": _number(_text(tds[3])),
+            })
+        surveys.append({
+            "survey": title,
+            "public_period": public[1].strip() if public else None,
+            "answer_period": answer[1].strip() if answer else None,
+            "courses": courses,
+        })
+    return {"surveys": surveys}
+
+
+def parse_eval_detail(html: str, charts: list[dict]) -> dict:
+    """授業評価結果照会の1授業分。charts はページのグラフ部品から取った設問ごとの選択肢と人数。"""
+    soup = _soup(html)
+    form = soup.find(id="funcForm") or soup
+    text = _text(form)
+    head = {}
+    for key, pattern in (
+        ("answer_period", r"回答期間\s*[:：]\s*(.+?)\s*対象者数"),
+        ("target", r"対象者数\s*[:：]\s*(\d+)\s*名"),
+        ("respondents", r"回答者数\s*[:：]\s*(\d+)\s*名"),
+        ("response_rate", r"回答率\s*[:：]\s*([\d.]+)\s*[％%]"),
+    ):
+        m = re.search(pattern, text)
+        if m:
+            head[key] = _number(m[1]) if key != "answer_period" else m[1]
+    # 「授業コード 授業名 （ 教員 ）集計結果」。授業名に括弧があってもよいよう、最後の括弧を教員とみなす
+    course = re.search(r"([A-Z]\d{7})\s+(.+)\s*[（(]\s*([^（）()]+?)\s*[）)]\s*集計結果", text)
+    # 設問の文は、グラフと同じ行番号(…:N:…)の .fr-box に入っている
+    questions: dict[int, str] = {}
+    for box in form.select(".fr-box"):
+        holder = box.find_parent(id=re.compile(r":(\d+):j_idt\d+$"))
+        m = re.search(r":(\d+):j_idt\d+$", holder["id"]) if holder else None
+        if m and int(m[1]) not in questions:
+            questions[int(m[1])] = _clean(box.get_text(" "))
+    items = []
+    for chart in charts:
+        m = re.search(r":(\d+):j_idt\d+$", chart.get("id") or "")
+        index = int(m[1]) if m else None
+        ticks = chart.get("ticks") or []
+        counts = {}
+        for point in chart.get("data") or []:
+            try:
+                n, pos = int(point[0]), int(point[1])
+            except (TypeError, ValueError, IndexError):
+                continue
+            if 0 < pos <= len(ticks):
+                counts[ticks[pos - 1]] = n
+        # 表示は「まったく…」が下なので、上(そう思う)から並べ直す
+        ordered = dict(reversed(list(counts.items())))
+        items.append({"question": questions.get(index), "answers": ordered})
+    comment_head = form.find(string=re.compile("教員コメント"))
+    comment = None
+    if comment_head is not None:
+        header = comment_head.find_parent("h3")
+        content = header.find_next_sibling(class_="ui-accordion-content") if header else None
+        comment = _text(content) or None
+    return {
+        "survey": survey[1] if (survey := re.search(r"集計結果.*?(\d{4}年度\s*\S+?アンケート)", text)) else None,
+        "code": course[1] if course else None,
+        "name": course[2].strip() if course else None,
+        "teachers": course[3] if course else None,
+        **head,
+        "questions": items,
+        "teacher_comment": comment,
+    }
+
+
+# ------------------------------------------------------------------ 学籍情報・健康診断
+
+
+def parse_labeled_sections(html: str) -> list[dict]:
+    """学籍情報照会(Bsb004)・健康診断情報照会(Bsb007)。見出しごとに「項目 → 値」をまとめる。
+    健康診断のように1項目に複数回分の列があるものは、空でない値をリストにする。"""
+    soup = _soup(html)
+    sections = []
+    for title, content in _accordion_sections(soup):
+        rows: list[tuple[str, list[str]]] = []
+        for tr in content.select("table.ui-panelgrid tr"):
+            # 1行に「項目・値」が2組並ぶこともあるので、見出しのセルごとに区切る
+            current: tuple[str, list[str]] | None = None
+            for td in tr.find_all("td", recursive=False):
+                if "ui-widget-header" in (td.get("class") or []):
+                    if current and current[0]:
+                        rows.append(current)
+                    current = (_text(td), [])
+                elif current is not None:
+                    current[1].append(_text(td))
+            if current and current[0]:
+                rows.append(current)
+        # 複数回分の列がある表は、列の位置(何回目か)を保ったまま、全項目が空の列だけ落とす
+        width = max((len(v) for _, v in rows), default=0)
+        used = [i for i in range(width) if any(i < len(v) and v[i] for _, v in rows)]
+        fields: dict[str, object] = {}
+        for label, values in rows:
+            if width <= 1:
+                fields[label] = values[0] if values and values[0] else None
+            else:
+                fields[label] = [(values[i] or None) if i < len(values) else None for i in used]
+        # 表の外の文(再検査の案内など)
+        notes = []
+        for node in content.find_all(["p", "li", "span", "div"]):
+            if node.find_parent("table") is not None or node.find(["p", "li", "div", "table"]) is not None:
+                continue
+            t = _text(node)
+            if t:
+                notes.append(t)
+        sections.append({"section": title, "fields": fields, "notes": list(dict.fromkeys(notes))[:10]})
+    return sections

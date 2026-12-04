@@ -373,6 +373,48 @@ class Portal:
                 # 成功・失敗どちらでも、ここから idle_seconds 秒使われなければ _watch が Edge を閉じる
                 self._last_used = asyncio.get_running_loop().time()
 
+    async def _run_once(self, op):
+        """予約・取消など、2回送ると困る操作 op を排他実行する。_run と違い、失敗しても自動でやり直さない
+        (確定ボタンを押した後に失敗すると、実は予約できていたのに二重に送ってしまうため)。"""
+        async with self._lock:
+            try:
+                return await op()
+            except LoginRequired:
+                await self.close()
+                raise
+            except PortalError:
+                raise
+            except Exception as e:
+                raise PortalError(f"操作中にエラーが発生しました: {type(e).__name__}: {str(e)[:500]}") from e
+            finally:
+                self._last_used = asyncio.get_running_loop().time()
+
+    async def open_sso(self, url: str, host: str) -> Page:
+        """統合認証(SECIOSS)でログインする学内サイトの url を開く。SECIOSS にログインしていなければ、
+        Ku-Port のトップを開いて自動ログインしてから開き直す。host はログイン後にいるはずのホスト名。"""
+        page = await self._start()
+        for attempt in range(2):
+            await page.goto(url, wait_until="domcontentloaded")
+            # SAML の自動 POST で何度か転送されるので、目的のホストに着くか、ログイン画面で止まるまで待つ
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 20
+            while loop.time() < deadline:
+                if host in page.url:
+                    await self._settle(page)
+                    if host in page.url:
+                        return page
+                try:
+                    if "secioss" in page.url and await page.locator(
+                        "#username_input:visible, input[type='password']:visible"
+                    ).count():
+                        break
+                except Exception:
+                    pass  # SAML の転送中は画面を読めないことがあるので、次の確認まで待つ
+                await asyncio.sleep(0.5)
+            if attempt == 0:
+                await self._goto_top()  # Ku-Port 経由で SECIOSS にログインする
+        raise LoginRequired(f"{host} に統合認証でログインできませんでした(現在: {page.url})。" + manual_login_instructions())
+
     async def _logged_out(self) -> bool:
         if not self._page or self._page.is_closed():
             return False
@@ -464,29 +506,111 @@ class Portal:
             return await self._submit(page, "funcForm:search")
         return await self._run(op)
 
+    async def _grades_step(self, code: str) -> Page:
+        """成績メニュー(ウィザード形式: はじめに → 授業評価回答 → 授業評価結果照会 → 成績照会)を、
+        画面 code が出るまで右上の「＞」で進める。"""
+        page = await self._open_menu("成績メニュー", "Pkx005")
+        for _ in range(6):
+            html = await self._content(page)
+            if f"[{code}]" in html:
+                return page
+            before = SCREEN_CODE_RE.search(html)
+            forward = page.locator(".transition-forward button").first
+            if not await forward.count() or not await forward.is_enabled():
+                raise PortalError(f"成績メニューを先に進めません(現在: {before.group(1) if before else '不明'})。")
+            await forward.click()
+            # 画面コードが変わるまで待つ
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + NAV_TIMEOUT_MS / 1000
+            moved = False
+            while loop.time() < deadline:
+                html = await self._content(page)
+                if LOGGED_OUT_TEXT in html:
+                    raise SessionLost("ポータルから自動ログアウトされました。")
+                now = SCREEN_CODE_RE.search(html)
+                if now and (not before or now.group(1) != before.group(1)):
+                    moved = True
+                    break
+                await asyncio.sleep(0.5)
+            if not moved:
+                raise PortalError(f"成績メニューの「＞」を押しても画面が変わりませんでした(目的: {code})。")
+            await self._settle(page, 5_000)
+        raise PortalError(f"成績メニューの画面 {code} までたどり着けませんでした。")
+
     async def grades(self) -> str:
         async def op():
-            page = await self._open_menu("成績メニュー", "Pkx005")
-            # 成績メニューはウィザード形式。右上の「＞」を成績照会(Kmg006)が出るまで押す
-            for _ in range(6):
+            return await self._content(await self._grades_step("Kmg006"))
+        return await self._run(op)
+
+    async def course_eval_pending(self) -> str:
+        """授業評価回答(Kmd011)。回答期間中の授業アンケートの一覧。"""
+        async def op():
+            return await self._content(await self._grades_step("Kmd011"))
+        return await self._run(op)
+
+    async def course_eval_results(self) -> str:
+        """授業評価結果照会(Kmd012)の一覧。"""
+        async def op():
+            return await self._content(await self._grades_step("Kmd012"))
+        return await self._run(op)
+
+    async def course_eval_detail(self, course_code: str, survey: str | None = None) -> tuple[str, list[dict]]:
+        """授業評価結果照会で授業 course_code の集計結果を開き、HTML と設問ごとのグラフの値を返す。
+        survey(例: 3Q)を指定するとそのアンケートの中から探す。省略時は一覧でいちばん上(新しい)ものの中から。"""
+        async def op():
+            page = await self._grades_step("Kmd012")
+            sections = page.locator("h3.ui-accordion-header")
+            link = None
+            for i in range(await sections.count()):
+                header = sections.nth(i)
+                # 一覧の名前は空白を半角にしてあるが、画面の見出しは全角空白なので、空白を除いて比べる
+                if survey and re.sub(r"\s+", "", survey) not in re.sub(r"\s+", "", await header.inner_text()):
+                    continue
+                content = header.locator("xpath=following-sibling::*[contains(@class,'ui-accordion-content')][1]")
+                candidate = content.locator("a").filter(
+                    has_text=re.compile(rf"^\s*{re.escape(course_code)}(?![0-9A-Za-z])")
+                )
+                if await candidate.count():
+                    link = candidate.first
+                    # 閉じている(過去の学期の)欄は、見出しを押して開いてから押す
+                    if not await link.is_visible():
+                        await header.click()
+                        await link.wait_for(state="visible", timeout=10_000)
+                    break
+            if link is None:
+                raise PortalError(
+                    f"授業評価結果に授業 {course_code}" + (f"(アンケート「{survey}」)" if survey else "")
+                    + " が見つかりません。get_course_evaluations の一覧の code と survey を使ってください。"
+                )
+            await link.click()
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + NAV_TIMEOUT_MS / 1000
+            charts: list[dict] = []
+            script = """() => Object.values((window.PrimeFaces && PrimeFaces.widgets) || {})
+                .filter(w => w && w.cfg && Array.isArray(w.cfg.data) && Array.isArray(w.cfg.ticks))
+                .map(w => ({id: w.cfg.id, ticks: w.cfg.ticks, data: w.cfg.data[0] || []}))"""
+            while loop.time() < deadline:
                 html = await self._content(page)
-                if "[Kmg006]" in html:
-                    return html
-                before = SCREEN_CODE_RE.search(html)
-                await page.locator(".transition-forward button").first.click()
-                # 画面コードが変わるまで待つ
-                loop = asyncio.get_running_loop()
-                deadline = loop.time() + NAV_TIMEOUT_MS / 1000
-                while loop.time() < deadline:
-                    html = await self._content(page)
-                    if LOGGED_OUT_TEXT in html:
-                        raise SessionLost("ポータルから自動ログアウトされました。")
-                    now = SCREEN_CODE_RE.search(html)
-                    if now and (not before or now.group(1) != before.group(1)):
+                if LOGGED_OUT_TEXT in html:
+                    raise SessionLost("ポータルから自動ログアウトされました。")
+                if "回答率" in html and "集計結果" in html:
+                    charts = await page.evaluate(script)
+                    if charts:
                         break
-                    await asyncio.sleep(0.5)
-                await self._settle(page, 5_000)
-            raise PortalError("成績照会画面までたどり着けませんでした。")
+                await asyncio.sleep(0.5)
+            else:
+                raise PortalError("授業アンケートの集計結果を表示できませんでした。")
+            await self._settle(page, 5_000)
+            charts = await page.evaluate(script) or charts  # 描画が終わってから取り直す(グラフの取りこぼし防止)
+            return await self._content(page), charts
+        return await self._run(op)
+
+    async def simple_screen(self, label: str, code: str) -> str:
+        """上部メニューの label を開いた画面 code の HTML(アンケート回答・Web申請状況確認・学籍情報照会など)。"""
+        async def op():
+            page = await self._open_menu(label, code)
+            await self._settle(page, 5_000)
+            return await self._content(page)
         return await self._run(op)
 
     async def attendance(self, term: str | None = None) -> str:
