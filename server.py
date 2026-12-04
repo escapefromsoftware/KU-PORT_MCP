@@ -22,12 +22,14 @@ from mcp.types import ToolAnnotations
 from kuport import handbook
 from kuport import library as lib
 from kuport import parsers
+from kuport import webprint as wp
 from kuport.portal import ROOT, LoginRequired, Portal
 from kuport.yoyaku import LSC_METHODS, LSC_NOTE_MAX, Reservations, norm_time, now_jst
 
 portal = Portal()
 yoyaku = Reservations(portal)
 library = lib.Library(portal)
+webprint = wp.WebPrint(portal)
 
 BulletinTab = Literal["全表示", "授業", "時間割変更", "未読", "新着", "重要", "既読", "申込", "フラグつき", "グループ"]
 DAYS = "月火水木金土"
@@ -117,6 +119,7 @@ mcp = MCPServer(
         "工学院大学の学生ポータル Ku-Port から、時間割・成績・出欠・掲示(検索・添付含む)・休講/補講・シラバス(検索含む)・空き教室を取得します。"
         "シャトルバスと学習支援センターの予約(照会・予約・キャンセル)、工手の泉(図書館の蔵書検索・利用状況・予約依頼・開館カレンダー・お知らせ、"
         "ICT サービスの障害/メンテナンス情報)も扱えます。"
+        "学内の Webプリント(オンデマンド印刷)へのファイル送信と残高・ジョブの確認もできます。"
         "ほかに授業アンケートの集計結果、学籍情報・健康診断、学生便覧(PDF)の検索、1日のまとめ(get_daily_brief)があります。"
         "学籍情報・健康診断は個人情報なので、利用者が求めたときだけ使ってください。"
         "各ツールは実際にポータルを操作するので、1回あたり数秒〜十数秒かかります。"
@@ -868,6 +871,70 @@ async def read_student_handbook(
     else:
         result.update(page=1, text=pages[0][:6000] if pages else "")
     return result
+
+
+# ------------------------------------------------------------------ Webプリント
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def get_webprint_status(include_finished: bool = False) -> dict[str, Any]:
+    """学内の Webプリント(オンデマンド印刷)の残高(ポイント)・今月の出力枚数・使えるプリンター・プリントジョブを取得する。
+
+    jobs は既定で保留中など未完了のものだけ。include_finished=True で印刷済み・キャンセル済みも含める。
+    各ジョブの job_id を cancel_webprint_job に渡すと取り消せる(保留中のものだけ)。
+    """
+    return await webprint.status(include_finished)
+
+
+@mcp.tool(annotations=BOOKING)
+async def submit_webprint(
+    file_path: str,
+    printer: Literal["新宿", "八王子"],
+    copies: int = 1,
+    color: Literal["白黒", "カラー", "自動"] = "白黒",
+    duplex: Literal["片面", "両面(長辺とじ)", "両面(短辺とじ)"] = "片面",
+    paper: Literal["A4", "A3", "A5", "B4", "B5"] | None = None,
+    confirm_token: str | None = None,
+) -> dict[str, Any]:
+    """この PC 上のファイルを学内の Webプリントに送る(2段階)。送ったジョブは「保留中」になり、
+    選んだキャンパスのプリンターの前でログインしたときに印刷される。料金(ポイント)もそのとき引かれる。
+
+    1回目は confirm_token なしで呼ぶ: ファイルと設定(ページ数・プリンター・部数など)と残高を返す(まだ送らない)。
+    部数・白黒/カラー・片面/両面・プリンターを利用者に見せて了承を得たら、同じ引数に confirm_token を付けて呼ぶと送る。
+    確認の後でファイルの中身が変わると確定できない(確認からやり直す)。
+    送った後に status が sent_unverified / processing のときや、エラーになったときは、送り直さずに get_webprint_status で確認すること。
+    file_path: 利用者が印刷を頼んだファイルのフルパス(この PC 上。30MB まで。PDF・Word・Excel・PowerPoint・画像・テキストなど)/
+    printer: 新宿 か 八王子 / copies: 部数(1〜99、既定1)/ color: 白黒(既定)・カラー・自動 /
+    duplex: 片面(既定)・両面(長辺とじ)・両面(短辺とじ) / paper: 用紙サイズ(省略時は指定なし=原稿のまま)。
+    取り消しは cancel_webprint_job(保留中のジョブだけ)。
+    """
+    if not 1 <= copies <= 99:
+        raise ToolError("copies は 1〜99 で指定してください。")
+    path = wp.check_file(file_path)
+    key = _confirm_key("webprint", file=str(path), fingerprint=wp.file_fingerprint(path), printer=printer,
+                       copies=copies, color=color, duplex=duplex, paper=paper)
+    if confirm_token:
+        expected = _redeem_token(confirm_token, key)
+        return await webprint.submit(path, printer, copies, color, duplex, paper, commit=True, expected=expected)
+    fingerprint = wp.file_fingerprint(path)
+    result = await webprint.submit(path, printer, copies, color, duplex, paper, commit=False)
+    return _preview(result, key, fingerprint)
+
+
+@mcp.tool(annotations=CANCELLING)
+async def cancel_webprint_job(job_id: int, confirm_token: str | None = None) -> dict[str, Any]:
+    """Webプリントの保留中のジョブを取り消す(2段階。取り消すと元に戻せない)。
+
+    1回目は confirm_token なしで呼ぶ: 対象のジョブ(ファイル名・作成日時・状態)と confirm_token を返すので、それを利用者に見せる。
+    利用者の了承後、同じ job_id に confirm_token を付けて呼ぶ。job_id は get_webprint_status の jobs の job_id。
+    印刷済みのジョブは取り消せない。
+    """
+    key = _confirm_key("webprint_cancel", job_id=job_id)
+    if confirm_token:
+        expected = _redeem_token(confirm_token, key)
+        return await webprint.cancel(job_id, commit=True, expected=expected)
+    result = await webprint.cancel(job_id, commit=False)
+    return _preview(result, key, result.get("_pinned"))
 
 
 # ------------------------------------------------------------------ まとめ

@@ -50,6 +50,16 @@ Ku-Port には API がないため、Playwright で Microsoft Edge（または G
 | `book_learning_support(subject, date, start_time, teacher, method, question, students?, confirm_token?)` | 個別指導を予約（2段階確認）。`method` は対面 / 遠隔、`question` は質問内容（必須・400字以内）。同じ日時に予約があると予約できない |
 | `cancel_learning_support_booking(date, start_time, confirm_token?)` | 学習支援センターの予約のキャンセル（2段階確認）。受講24時間前まで |
 
+### Webプリント（学内のオンデマンド印刷）
+
+| ツール | 内容 |
+|---|---|
+| `get_webprint_status(include_finished?)` | 残高（ポイント）・今月の出力枚数・プリンター・プリントジョブ |
+| `submit_webprint(file_path, printer, copies?, color?, duplex?, paper?, confirm_token?)` | この PC 上のファイル（PDF・Office・画像など）を送る（2段階確認）。ジョブは「保留中」になり、選んだキャンパス（新宿・八王子）のプリンターの前でログインしたときに印刷され、料金もそのとき引かれる |
+| `cancel_webprint_job(job_id, confirm_token?)` | 保留中のジョブを取り消す（2段階確認） |
+
+Webプリントのログインは統合認証と同じ ID・パスワード（`.env`）を使います。
+
 ### 工手の泉（図書館・ICT サービス）
 
 | ツール | 内容 |
@@ -253,6 +263,7 @@ Web 版はクラウド上で動くため、PC の中のこのサーバーには�
 - `kuport/portal.py` … ブラウザ操作（ログイン・画面遷移・HTML 取得）
 - `kuport/parsers.py` … HTML → 構造化データ
 - `kuport/yoyaku.py` … シャトルバス・学習支援センター予約(yoyaku.sc.kogakuin.ac.jp)の操作と解析
+- `kuport/webprint.py` … Webプリント(print.ccs.kogakuin.ac.jp)のログイン・ファイル送信・ジョブ一覧・取り消し
 - `kuport/handbook.py` … 学生便覧(大学の公開サイトの PDF)の一覧・文字の抽出・検索
 - `kuport/library.py` … 工手の泉(図書館 OPAC・開館カレンダー・お知らせ、ICT サービスのお知らせ)の操作と解析
 - `capture.py` … 画面 HTML の保存・手動ログイン用ツール
