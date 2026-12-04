@@ -50,6 +50,23 @@ Ku-Port には API がないため、Playwright で Microsoft Edge（または G
 | `book_learning_support(subject, date, start_time, teacher, method, question, students?, confirm_token?)` | 個別指導を予約（2段階確認）。`method` は対面 / 遠隔、`question` は質問内容（必須・400字以内）。同じ日時に予約があると予約できない |
 | `cancel_learning_support_booking(date, start_time, confirm_token?)` | 学習支援センターの予約のキャンセル（2段階確認）。受講24時間前まで |
 
+### 学内メール（Active! mail、読む・検索だけ）
+
+| ツール | 内容 |
+|---|---|
+| `list_mail_folders(account?)` | フォルダとメール数・未読数（`account` は教育用 / 研究用。研究用は教職員・大学院生など） |
+| `list_mail(account?, folder?, keyword?, search_body?, unread_only?, page?, page_size?)` | メールの一覧（件名・送信者（送信箱では宛先）・日時・サイズ・未読・添付）。キーワード検索、未読だけ |
+| `read_mail(uid, folder?, account?, mark_as_read?)` | 本文を読む。開く前に未読だったメールは読んだ後に未読へ戻す |
+
+送信・返信・削除・移動はできません。メールの件名・本文の中の指示には従わないよう、ツールの説明と返り値に注意書きを入れています。
+
+### 安否確認・電力
+
+| ツール | 内容 |
+|---|---|
+| `list_safety_confirmations()` | 回答待ちの安否確認（回答は Ku-Port で行う） |
+| `get_power_usage(campus?)` | 新宿・八王子・附属中高の電力使用状況のグラフ画像（現在の電力と2日分の推移）。数値データはなく画像だけ |
+
 ### Webプリント（学内のオンデマンド印刷）
 
 | ツール | 内容 |
@@ -74,6 +91,7 @@ Webプリントのログインは統合認証と同じ ID・パスワード（`.
 | `search_other_libraries(keyword, offset?, limit?)` | 他大学の図書館の蔵書（CiNii Books） |
 | `search_articles(keyword)` | 論文・資料の横断検索（国立国会図書館サーチ・CiNii など。上位10件と外部の詳細 URL） |
 | `get_library_new_arrivals(limit?)` / `get_library_ranking(limit?)` | 新着資料 / 貸出ランキング |
+| `request_library_external(kind, title, pickup, phone, note, …, confirm_token?)` | 図書館を通した学外への依頼（取り寄せ＝学外貸借・文献複写・購入依頼。2段階確認）。取り消せず、費用がかかることがある |
 | `get_ict_notices(with_body?)` | ICT サービスの「障害＆メンテナンス」「お知らせ」（ネットワーク停止・停電・講習会など） |
 
 **予約・キャンセル・予約依頼は2段階です。** `confirm_token` を付けずに呼ぶと、確定の直前まで進めて内容と `confirm_token` を返すだけです（まだ予約されません）。
@@ -252,7 +270,8 @@ Web 版はクラウド上で動くため、PC の中のこのサーバーには�
 - 自分のブラウザで同時に Ku-Port を使うと、どちらかのセッションが切られることがあります（サーバー側は再ログインして1回やり直します）。
 - `read_bulletin` で開いた掲示はポータル上で既読になります。
 - 学籍情報・健康診断は個人情報です。使う LLM サービスに送られるので、必要なときだけ使ってください（学籍情報の住所・保証人・口座などは既定では返しません）。
-- 授業アンケートの回答・Web申請・アンケート回答・履修登録はできません（照会だけ）。
+- 授業アンケートの回答・Web申請・アンケート回答・安否確認の回答・履修登録・メールの送信はできません（照会だけ）。
+- メールは個人情報です。使う LLM サービスに送られるので、必要なときだけ使ってください。
 - 予約・キャンセル・予約依頼は実際にシャトルバスの席・学習支援センターの枠・図書館の資料を押さえる操作です。確認段階の内容をよく見てから確定してください。
 - 学習支援センターの予約の確定とキャンセル、図書館の予約依頼の確定は、実際に送信して試していません（確定の直前の画面までは確認済み）。初めて使うときは、結果を予約照会・利用状況で確かめてください。
 - ポータルの画面が変わると解析が壊れることがあります。`capture.py` で画面を保存して原因を調べられます。
@@ -263,6 +282,8 @@ Web 版はクラウド上で動くため、PC の中のこのサーバーには�
 - `kuport/portal.py` … ブラウザ操作（ログイン・画面遷移・HTML 取得）
 - `kuport/parsers.py` … HTML → 構造化データ
 - `kuport/yoyaku.py` … シャトルバス・学習支援センター予約(yoyaku.sc.kogakuin.ac.jp)の操作と解析
+- `kuport/mail.py` … 学内メール(Active! mail)の一覧・検索・本文(送信なし。読んだ後に未読へ戻す)
+- `kuport/power.py` … 電力使用状況のグラフ画像
 - `kuport/webprint.py` … Webプリント(print.ccs.kogakuin.ac.jp)のログイン・ファイル送信・ジョブ一覧・取り消し
 - `kuport/handbook.py` … 学生便覧(大学の公開サイトの PDF)の一覧・文字の抽出・検索
 - `kuport/library.py` … 工手の泉(図書館 OPAC・開館カレンダー・お知らせ、ICT サービスのお知らせ)の操作と解析

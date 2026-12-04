@@ -562,6 +562,127 @@ class Library:
         return await (self.portal._run_once(op) if commit else self.portal._run(op))
 
 
+    async def request_external(self, kind: str, fields: dict[str, str], pickup: str, phone: str, note: str,
+                               color: bool, source: str, commit: bool) -> dict:
+        """学外への依頼(取り寄せ=貸借・文献複写・購入依頼)。commit=False なら依頼内容確認画面まで進めて内容を返すだけ。"""
+        spec = EXTERNAL[kind]
+
+        async def op():
+            before = _request_count(parse_usage(await self._usage_html()), spec["section"]) if commit else None
+            page = await self._login()
+            await page.goto(f"{OPAC}/cattab.do?svcaction={spec['action']}", wait_until="domcontentloaded")
+            await self.portal._settle(page, 8_000)
+            # フォームは name ではなく id で付いているので、document.forms[...](名前・id のどちらでも引ける)で確かめる
+            found = False
+            for _ in range(30):
+                if await page.evaluate("(n) => !!document.forms[n]", spec["form"]):
+                    found = True
+                    break
+                await asyncio.sleep(0.5)
+            if not found:
+                raise PortalError(f"{kind}の画面を開けませんでした。OPAC の画面構成が変わった可能性があります。")
+            await self._nav(page, lambda: page.evaluate(
+                "(n) => { const f = document.forms[n]; f.target = '_self'; f.submit(); }", spec["form"]))
+            # 依頼条件選択: 複写は複写元(図書 B / 雑誌 S)を選ぶ。ほかは選択肢が1つなので既定のまま →「次へ」
+            if kind == "複写":
+                code = "B" if source == "図書" else "S"
+                kind_radio = page.locator(f"input[type=radio][name=bsflg][value='{code}']")
+                if not await kind_radio.count():
+                    raise PortalError(f"複写元「{source}」を選べません。")
+                await kind_radio.first.check()
+            html = await self._nav(page, lambda: page.locator("button:has(img[alt='次へ']), a:has(img[alt='次へ'])").first.click())
+            if not await page.locator("[name=wk_tel_inp]").count():
+                raise PortalError(f"{kind}の入力画面に進めませんでした。" + _opac_message(html))
+            for name, value in fields.items():
+                if value:
+                    box = page.locator(f"[name='{name}']")
+                    if not await box.count():
+                        raise PortalError(f"入力欄 {name} がありません。OPAC の画面構成が変わった可能性があります。")
+                    await box.first.fill(value)
+            await page.fill("[name=wk_tel_inp]", phone)
+            if note:
+                if not await page.locator("[name=note]").count():
+                    raise PortalError("備考の欄がありません。OPAC の画面構成が変わった可能性があります。")
+                await page.locator("[name=note]").first.fill(note)
+            radio = page.locator(f"input[type=radio][name={spec['pickup_field']}][value='{CAMPUS_CODES[pickup]}']")
+            if not await radio.count():
+                raise PortalError(f"受取館「{pickup}」を選べません。")
+            await radio.first.check()
+            if kind == "複写":
+                colcp = page.locator(f"input[type=radio][name=colcp][value='{'10' if color else '20'}']")
+                if not await colcp.count():
+                    raise PortalError("カラーコピーの選択欄がありません。")
+                await colcp.first.check()
+            html = await self._nav(page, lambda: page.locator("a:has(img[alt='申込']), button:has(img[alt='申込'])").first.click())
+            if "依頼内容確認" not in html or await page.locator("[name=wk_tel_inp]:visible").count():
+                # 入力画面に戻された = 必須項目の不足など
+                raise PortalError(f"{kind}の確認画面に進めませんでした。必須項目を確かめてください。" + _page_error(html))
+            info = {"kind": kind, "pickup": pickup, **{k: v for k, v in fields.items() if v}, "note": note,
+                    **({"color": color, "source": source} if kind == "複写" else {})}
+            if not commit:
+                return {"status": "preview", "request": info, "confirm_page": _opac_main_text(html, "依頼内容確認")}
+
+            # 確認画面の「決定」。画面の上下に同じボタンがあることがあるので、送り先がすべて同じなら最初のものを押す
+            final = page.locator("a:has(img[alt='決定']), button:has(img[alt='決定'])")
+            targets = set()
+            for i in range(await final.count()):
+                onclick = await final.nth(i).get_attribute("onclick") or ""
+                m = re.search(r"/webopac/(\w+)\.do", onclick)
+                targets.add(m.group(1) if m else onclick)
+            # 送り先は「…exe.do」(予約依頼の決定は rsvexe.do)。送り先が分からないボタンは押さない
+            if len(targets) != 1 or not all(re.fullmatch(r"\w+exe", t or "") for t in targets):
+                raise PortalError("確認画面の決定ボタンを特定できなかったため、申込を中止しました。サイトから操作してください。")
+            done = None
+            try:
+                done = await self._nav(page, lambda: final.first.click())
+            except Exception:
+                pass  # 結果は利用状況で確かめる(再送はしない)
+            result_text = _opac_main_text(done, "依頼") if done else None
+            error = None
+            try:
+                after = _request_count(parse_usage(await self._usage_html()), spec["section"])
+            except Exception as e:
+                after, error = None, e
+            if before is not None and after is not None and after > before:
+                return {"status": "requested", "request": info, "result_page": result_text,
+                        "count": {"before": before, "after": after}}
+            return {
+                "status": "sent_unverified", "request": info, "result_page": result_text,
+                "count": {"before": before, "after": after},
+                "message": "決定ボタンは押しましたが、利用状況の依頼件数が増えたことを確認できませんでした"
+                           + (f"(照会のエラー: {type(error).__name__})" if error else "")
+                           + "。申込が完了している可能性があるので、やり直さずに get_library_status で確認してください。",
+            }
+        return await (self.portal._run_once(op) if commit else self.portal._run(op))
+
+
+# 学外への依頼の種類ごとの画面(フォーム名・受取館の欄・利用状況の見出し)
+EXTERNAL = {
+    "取り寄せ": {"action": "orderILN", "form": "head_illform", "pickup_field": "reqar", "section": "貸借依頼"},
+    "複写": {"action": "orderICP", "form": "head_illform", "pickup_field": "reqar", "section": "複写依頼"},
+    "購入": {"action": "orderODR", "form": "head_odrform", "pickup_field": "odrar", "section": "購入依頼"},
+}
+
+
+def _request_count(usage: dict, section: str) -> int | None:
+    """利用状況の「〇〇依頼をしている資料 N件」の N。"""
+    for sec in usage["sections"]:
+        if sec["name"] == section:
+            for line in sec["lines"]:
+                m = re.search(r"している資料\s*(\d+)\s*件", line)
+                if m:
+                    return int(m.group(1))
+    return None
+
+
+def _page_error(html: str) -> str:
+    """入力画面に出たエラーの文(赤字など)。"""
+    soup = _soup(html)
+    texts = [t for t in (_text(n) for n in soup.select(
+        ".opac_error, .error, .err, font[color], span[style*='red'], span[style*='#f00'], span[style*='#ff0000']"
+    )) if len(t) > 3 and not re.fullmatch(r"[*※（）()必須\s]+", t)]
+    return f"(画面のメッセージ: {' / '.join(texts)[:200]})" if texts else _opac_message(html)
+
 def _reservation_count(usage: dict) -> int | None:
     """利用状況の「予約をしている資料 N件」の N。"""
     for section in usage["sections"]:
