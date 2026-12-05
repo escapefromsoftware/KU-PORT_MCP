@@ -53,7 +53,7 @@ Ku-LMS も統合認証なので、Ku-Port と同じ ID・パスワード・ブ�
 課題一覧の読み方と資料ファイルの取り出し方は [KLPF](https://github.com/SAYUTIM/KLPF)（MIT License）の課題リストアップ・教材一括オープン機能を参考にしました。
 `get_daily_brief` にも、3日以内に期限が来る Ku-LMS の課題（`lms_due_soon`）が入ります。
 資料の保存先は `.env` の `KULMS_SAVE_DIR` です（省略時は `downloads/lms/`）。Google ドライブ for desktop で同期している大学のドライブのフォルダ（例: `G:\マイドライブ\Ku-LMS`）にすると、保存した資料がそのまま大学のドライブに入ります。
-Google ドライブのリンク先は、Ku-Port と同じブラウザのプロファイルで大学の Google アカウント（`KUPORT_ID@g.kogakuin.jp`。`KULMS_GOOGLE_ACCOUNT` で変更可）にログインして取り出します。Google ドキュメント形式のものは docx / pptx / xlsx に書き出して保存し、同じ名前・大きさのファイルがすでにあれば保存し直しません。`KULMS_MAX_FILE_MB`（既定 300）より大きいファイルと、オーナーがダウンロードを禁止しているファイルは、開くためのショートカット（.url）を置きます。
+Google ドライブのリンク先は Ku-Port と同じブラウザのプロファイルで大学の Google アカウント（`@g.kogakuin.jp`）にログインして取り出します。ログインが切れているときは `.env` の `KULMS_GOOGLE_ACCOUNT` に書いたアカウントでログインし直し、書いていなければ Google のアカウント選択画面にある `@g.kogakuin.jp` のアカウントを選びます。Google ドキュメント形式のものは docx / pptx / xlsx に書き出して保存し、同じ名前・大きさのファイルがすでにあれば保存し直しません。`KULMS_MAX_FILE_MB`（既定 300）より大きいファイルと、オーナーがダウンロードを禁止しているファイルは、開くためのショートカット（.url）を置きます。
 
 ### シャトルバス・学習支援センターの予約
 

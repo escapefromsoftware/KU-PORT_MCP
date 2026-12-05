@@ -54,11 +54,8 @@ def is_drive_url(url: str | None) -> bool:
 
 
 def google_account() -> str:
-    acct = os.getenv("KULMS_GOOGLE_ACCOUNT", "").strip()
-    if not acct:
-        sid = os.getenv("KUPORT_ID", "").strip().lower()
-        acct = f"{sid}@g.kogakuin.jp" if sid else ""
-    return acct
+    """大学の Google アカウント(.env の KULMS_GOOGLE_ACCOUNT)。KUPORT_ID とは別物なので、ここからは作らない。"""
+    return os.getenv("KULMS_GOOGLE_ACCOUNT", "").strip()
 
 
 def safe_name(name: str | None, fallback: str = "download") -> str:
@@ -156,8 +153,9 @@ class Drive:
                 if gp.url.startswith("https://drive.google.com/drive"):
                     return
                 if "accounts.google.com" in gp.url:
-                    chooser = gp.locator(f"[data-identifier='{acct}']") if acct else None
-                    if chooser is not None and await chooser.count():
+                    # 未設定なら、アカウントの選択画面にある大学のアカウント(@g.kogakuin.jp)を選ぶ
+                    chooser = gp.locator(f"[data-identifier='{acct}']" if acct else "[data-identifier$='@g.kogakuin.jp']")
+                    if await chooser.count():
                         await chooser.first.click()
                     elif not typed and acct and await gp.locator("input[type=email]:visible").count():
                         await gp.locator("input[type=email]:visible").fill(acct)
@@ -167,7 +165,7 @@ class Drive:
                         break  # Google のパスワードを求められた(統合認証に転送されない)
                 await asyncio.sleep(1)
             raise LoginRequired(
-                "大学の Google アカウント(" + (acct or "アカウント未設定") + ")に自動でログインできませんでした"
+                "大学の Google アカウント(" + (acct or ".env の KULMS_GOOGLE_ACCOUNT が未設定") + ")に自動でログインできませんでした"
                 f"(現在: {gp.url.split('?')[0]})。KUPORT_HEADLESS=0 で一度 capture.py を実行し、開いたブラウザで"
                 " https://drive.google.com に大学のアカウントでログインしてください。"
             )
