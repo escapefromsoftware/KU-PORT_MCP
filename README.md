@@ -36,6 +36,25 @@ Ku-Port には API がないため、Playwright で Microsoft Edge（または G
 | `read_student_handbook(document, year?, keyword?, page?)` | 便覧の PDF を検索・読む（卒業・進級条件、履修登録、GPA、カリキュラム表など）。PDF と抜き出した文字は `downloads/handbook/` に保存して使い回す |
 | `get_daily_brief(date?, include_buses?)` | 1日のまとめ（その曜日の授業・時間割変更・バスと学習支援の予約・図書館の開館・ICT の停止予定）。授業が八王子と新宿にまたがる日は移動の向きとバスの便も付ける |
 
+### Ku-LMS（課題・お知らせ・資料・レポート提出）
+
+| ツール | 内容 |
+|---|---|
+| `list_lms_assignments(days?, include_no_deadline?, include_learning_support?)` | Ku-LMS の課題一覧から、済んでいないレポート・テスト・アンケートを期限の近い順に（残り時間つき）。`days` で何日以内に期限が来るものだけにする。学習支援センターの自習用テストと期限のないものは既定で除く |
+| `list_lms_notices(limit?, unread_only?)` | Ku-LMS のお知らせ一覧（担当教員からの連絡・レポート提出期限通知など。本文なし） |
+| `read_lms_notice(notice_id)` | お知らせの本文（開くと既読になる） |
+| `list_lms_courses()` | 講義一覧（今年度、曜日・時限・期・担当、`course_id`） |
+| `list_lms_materials(course)` | 講義の「授業・教材」。授業（回）ごとの説明文とその中の URL、教材（資料・レポートなど）の一覧と状況。`course` は講義名か `course_id` |
+| `get_lms_material(material_id, course?, download?)` | 教材を開く。資料は、Ku-LMS に置かれたファイルと、Google ドライブ・ドキュメントのリンク先（フォルダなら中のファイル）を大学の Google アカウントで取り出して `<保存先>/<講義名>/<番号 授業回>/` に保存する（ファイルが複数ある資料はさらに資料名のフォルダ）。レポートは提出期間・状況・課題文・回答方法（回答欄 / ファイル）を返す。テスト・アンケートは開かない |
+| `save_lms_link(url, course?, lesson?)` | 授業の説明文や課題文にある Google ドライブ・ドキュメントのリンク先を `<保存先>/<講義名>/<番号 授業回>/` に保存する |
+| `submit_lms_report(material_id, course?, file_paths?, answer?, comment?, confirm_token?)` | レポートを提出する（2段階）。ファイル（5個・1つ20MB・合計100MBまで）か回答欄の文章を送る |
+
+Ku-LMS も統合認証なので、Ku-Port と同じ ID・パスワード・ブラウザのプロファイルでログインします。
+課題一覧の読み方と資料ファイルの取り出し方は [KLPF](https://github.com/SAYUTIM/KLPF)（MIT License）の課題リストアップ・教材一括オープン機能を参考にしました。
+`get_daily_brief` にも、3日以内に期限が来る Ku-LMS の課題（`lms_due_soon`）が入ります。
+資料の保存先は `.env` の `KULMS_SAVE_DIR` です（省略時は `downloads/lms/`）。Google ドライブ for desktop で同期している大学のドライブのフォルダ（例: `G:\マイドライブ\Ku-LMS`）にすると、保存した資料がそのまま大学のドライブに入ります。
+Google ドライブのリンク先は、Ku-Port と同じブラウザのプロファイルで大学の Google アカウント（`KUPORT_ID@g.kogakuin.jp`。`KULMS_GOOGLE_ACCOUNT` で変更可）にログインして取り出します。Google ドキュメント形式のものは docx / pptx / xlsx に書き出して保存し、同じ名前・大きさのファイルがすでにあれば保存し直しません。`KULMS_MAX_FILE_MB`（既定 300）より大きいファイルと、オーナーがダウンロードを禁止しているファイルは、開くためのショートカット（.url）を置きます。
+
 ### シャトルバス・学習支援センターの予約
 
 | ツール | 内容 |
@@ -282,6 +301,8 @@ Web 版はクラウド上で動くため、PC の中のこのサーバーには�
 - `kuport/portal.py` … ブラウザ操作（ログイン・画面遷移・HTML 取得）
 - `kuport/parsers.py` … HTML → 構造化データ
 - `kuport/yoyaku.py` … シャトルバス・学習支援センター予約(yoyaku.sc.kogakuin.ac.jp)の操作と解析
+- `kuport/gdrive.py` … Google ドライブ・ドキュメントの共有リンクからファイルを取り出して保存
+- `kuport/lms.py` … Ku-LMS(study.ns.kogakuin.ac.jp)の課題一覧・お知らせ・講義の教材・資料のダウンロード・レポート提出
 - `kuport/mail.py` … 学内メール(Active! mail)の一覧・検索・本文(送信なし。読んだ後に未読へ戻す)
 - `kuport/power.py` … 電力使用状況のグラフ画像
 - `kuport/webprint.py` … Webプリント(print.ccs.kogakuin.ac.jp)のログイン・ファイル送信・ジョブ一覧・取り消し
