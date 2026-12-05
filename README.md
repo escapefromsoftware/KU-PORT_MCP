@@ -180,20 +180,30 @@ claude mcp add -s user kuport -- <PATH>\.venv\Scripts\python.exe <PATH>\server.p
 
 ### Claude デスクトップアプリ
 
-設定ファイルの `mcpServers` に追加し、アプリを完全に終了（タスクトレイから「終了」）して起動し直します。
-設定ファイルは「設定 → 開発者 → 構成を編集」から開けます（Microsoft Store 版では `%LOCALAPPDATA%\Claude-Data\<パッケージ名>\claude_desktop_config.json` にあることがあります）。
+チャット（普通の会話）から使えます。使えるのは、このサーバーを置いた PC のアプリだけです。
 
-```json
-{
-  "mcpServers": {
-    "kuport": {
-      "command": "<PATH>\\.venv\\Scripts\\python.exe",
-      "args": ["<PATH>\\server.py"],
-      "env": { "KUPORT_PROFILE_DIR": "profile-desktop" }
-    }
-  }
-}
-```
+1. 設定ファイル `claude_desktop_config.json` を開きます。
+   - 「設定 → 開発者 → 構成を編集」から開けます。
+   - Microsoft Store 版は `%APPDATA%\Claude` ではなく、`%LOCALAPPDATA%\Claude-Data\claude_<英数字>\claude_desktop_config.json` を読みます。
+2. 設定ファイルのいちばん外側の `{ }` の中に、`mcpServers` を追加します。ほかの項目（`preferences` など）は消さないでください。
+
+   ```json
+   {
+     "mcpServers": {
+       "kuport": {
+         "command": "<PATH>\\.venv\\Scripts\\python.exe",
+         "args": ["<PATH>\\server.py"],
+         "env": { "KUPORT_PROFILE_DIR": "profile-desktop" }
+       }
+     }
+   }
+   ```
+
+   `env` の行は Claude Code などとブラウザのプロファイルを分けるための設定です。新しいプロファイルなので、初回は OTP が要ります（上の「複数のクライアントで同時に使う場合」）。省くと `.env` と同じプロファイルを使い、ほかのクライアントと同時に呼んだときは後から呼んだほうが優先されます。
+3. アプリを完全に終了して起動し直します。ウィンドウを閉じるだけでは終わらないので、タスクトレイのアイコンを右クリックして「終了」を選びます。
+4. チャットの入力欄の「＋」（またはツールのボタン）を開き、一覧に kuport が出ていれば使えます。「今日の授業教えて」などと聞きます。
+   - 初めてツールを使うときは、使ってよいか聞かれるので許可します。
+   - 予約・キャンセル・Webプリントの送信・レポートの提出は2段階です。先に内容が表示されるので、確かめてから「お願い」などと答えると実行されます。
 
 ### Antigravity
 
