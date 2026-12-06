@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import secrets
@@ -681,7 +682,8 @@ async def get_library_calendar(campus: Campus | None = None, date: str | None = 
         raise ToolError("days は 1〜62 で指定してください。")
     start = _parse_date(date, required=False) or now_jst().date()
     campuses = [campus] if campus else list(lib.LIBRARY_CALENDARS)
-    return {c: await lib.library_calendar(c, start, days) for c in campuses}
+    results = await asyncio.gather(*(lib.library_calendar(c, start, days) for c in campuses))
+    return dict(zip(campuses, results))
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -1356,14 +1358,24 @@ async def get_daily_brief(date: str | None = None, include_buses: bool | None = 
     day = _parse_date(date, required=False) or now_jst().date()
     brief: dict[str, Any] = {"date": day.isoformat(), "weekday": "月火水木金土日"[day.weekday()], "errors": {}}
 
+    bg_tasks: list[asyncio.Task] = []
+
     async def part(name: str, coro):
         try:
             return await coro
         except LoginRequired:
+            for t in bg_tasks:
+                if not t.done():
+                    t.cancel()
             raise  # ログインが要るときは、手順を省略せずにそのまま伝える(残りの画面も開けないため)
         except Exception as e:
             brief["errors"][name] = str(e)[:300]
             return None
+
+    # ブラウザを使わない公開 HTTP 取得(図書館カレンダー・ICT お知らせ)はブラウザ操作と並行して進める
+    cal_tasks = {c: asyncio.create_task(lib.library_calendar(c, day, 1)) for c in lib.LIBRARY_CALENDARS}
+    ict_task = asyncio.create_task(lib._http_get(lib.ICT_TOP))
+    bg_tasks.extend([*cal_tasks.values(), ict_task])
 
     timetable = await part("classes", portal.timetable())
     classes = []
@@ -1401,12 +1413,12 @@ async def get_daily_brief(date: str | None = None, include_buses: bool | None = 
             if start <= datetime.fromisoformat(it["deadline"]) <= start + timedelta(days=3)
         ]
     calendars = {}
-    for campus in lib.LIBRARY_CALENDARS:
-        cal = await part(f"library_{campus}", lib.library_calendar(campus, day, 1))
+    for campus, task in cal_tasks.items():
+        cal = await part(f"library_{campus}", task)
         if cal:
             calendars[campus] = cal[0]["status"] + ("(定期試験期間)" if cal[0]["exam_period"] else "")
     brief["library"] = calendars
-    ict = await part("ict_notices", lib._http_get(lib.ICT_TOP))
+    ict = await part("ict_notices", ict_task)
     if ict:
         brief["ict_notices"] = [it for items in lib.parse_ict_top(ict).values() for it in items
                                 if day in _notice_days(it)]

@@ -126,8 +126,11 @@ class WebPrint:
     async def _login(self) -> Page:
         page = await self.portal._start()
         await page.goto(DASHBOARD, wait_until="domcontentloaded")
-        await self.portal._settle(page, 8_000)
         if _logged_in_url(page.url):
+            try:
+                await page.wait_for_selector("#balance, #totalSheets", state="attached", timeout=8_000)
+            except Exception:
+                pass
             return page
         if not (self.portal.user_id and self.portal.password):
             raise LoginRequired("Webプリントにログインするには .env に KUPORT_ID と KUPORT_PASSWORD を設定してください。")
@@ -148,7 +151,10 @@ class WebPrint:
                 "Webプリントにログインできませんでした" + (f"({message})" if message else "")
                 + "。ID・パスワード(統合認証と同じ)を確認してください。"
             ) from None
-        await self.portal._settle(page, 8_000)
+        try:
+            await page.wait_for_selector("#balance, #totalSheets", state="attached", timeout=8_000)
+        except Exception:
+            pass
         return page
 
     async def _jobs(self, page: Page) -> list[dict]:
@@ -156,7 +162,6 @@ class WebPrint:
         ジョブ一覧の画面を開いた状態でないと空の一覧が返るので、先にその画面にいるようにする。"""
         if "PrintJobs" not in page.url:
             await page.goto(JOBS, wait_until="domcontentloaded")
-            await self.portal._settle(page, 8_000)
         jobs: list[dict] = []
         offset = 0
         while True:
@@ -181,8 +186,12 @@ class WebPrint:
                 return jobs
 
     async def _dashboard(self, page: Page) -> dict:
-        await page.goto(DASHBOARD, wait_until="domcontentloaded")
-        await self.portal._settle(page, 8_000)
+        if "/user/userdashboard" not in page.url.lower() or not await page.locator("#balance").count():
+            await page.goto(DASHBOARD, wait_until="domcontentloaded")
+            try:
+                await page.wait_for_selector("#balance, #totalSheets", state="attached", timeout=8_000)
+            except Exception:
+                pass
         values = await page.evaluate(
             """() => ({
                 sheets: document.querySelector('#totalSheets')?.value,
@@ -198,7 +207,10 @@ class WebPrint:
 
     async def _printers(self, page: Page) -> dict[str, str]:
         await page.goto(UPLOAD, wait_until="domcontentloaded")
-        await self.portal._settle(page, 8_000)
+        try:
+            await page.wait_for_selector("#pm_PrintQueue", state="attached", timeout=8_000)
+        except Exception:
+            pass
         options = await page.evaluate(
             "() => [...document.querySelectorAll('#pm_PrintQueue option')].map(o => [o.value, o.textContent.trim()])"
         )

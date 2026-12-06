@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -54,6 +55,9 @@ LIBRARY_CALENDARS = {
 _STATUS_ORDER = ["閉館", "短縮開館", "通常開館"]
 WEEKDAYS = "月火水木金土日"
 JST = timezone(timedelta(hours=9))
+# 公開 Google カレンダーの iCal キャッシュ(カレンダー ID → (取得時刻, テキスト))
+_ICAL_CACHE: dict[str, tuple[float, str]] = {}
+_ICAL_TTL_S = 600.0
 
 
 def _clean(value: str | None) -> str:
@@ -366,12 +370,22 @@ def _span(start, end) -> list[Date]:
     return [start + timedelta(days=i) for i in range(max((e - start).days, 1))]
 
 
+async def _get_ical(cid: str) -> str:
+    now = time.monotonic()
+    hit = _ICAL_CACHE.get(cid)
+    if hit and now - hit[0] < _ICAL_TTL_S:
+        return hit[1]
+    text = await _http_get(_GCAL.format(cid))
+    _ICAL_CACHE[cid] = (now, text)
+    return text
+
+
 async def library_calendar(campus: str, start: Date, days: int) -> list[dict]:
     import icalendar
     import recurring_ical_events
 
     cals = LIBRARY_CALENDARS[campus]
-    texts = await asyncio.gather(*(_http_get(_GCAL.format(cid)) for cid in cals.values()))
+    texts = await asyncio.gather(*(_get_ical(cid) for cid in cals.values()))
     end = start + timedelta(days=days)
     by_day: dict[Date, set[str]] = {start + timedelta(days=i): set() for i in range(days)}
     for kind, text in zip(cals, texts):
@@ -410,8 +424,19 @@ class Library:
     async def _login(self) -> Page:
         """OPAC に統合認証でログインした状態にする。利用者サービスを開くとSSOを経由して戻ってくる。"""
         page = await self.portal._start()
+        try:
+            if OPAC_HOST in page.url and await page.locator("#head_askform").count() and await page.locator(
+                ".loginArea #useInfoLink, .loginArea [onclick*='opacLogoff']"
+            ).count():
+                return page
+        except Exception:
+            pass
         for attempt in range(2):
-            await page.goto(ASK_MENU, wait_until="domcontentloaded")
+            try:
+                await page.goto(ASK_MENU, wait_until="domcontentloaded")
+            except Exception:
+                # OPAC の即座のリダイレクト(ufisnd.do 等)で goto が中断されることがあるので、下のループで遷移完了を待つ
+                pass
             loop = asyncio.get_running_loop()
             deadline = loop.time() + 30
             while loop.time() < deadline:
@@ -420,7 +445,6 @@ class Library:
                     if OPAC_HOST in page.url and await page.locator(
                         ".loginArea #useInfoLink, .loginArea [onclick*='opacLogoff']"
                     ).count():
-                        await self.portal._settle(page)
                         return page
                     if "secioss" in page.url and await page.locator(
                         "#username_input:visible, input[type='password']:visible"
@@ -428,15 +452,14 @@ class Library:
                         break
                 except Exception:
                     pass  # SSO の転送中は画面を読めないことがあるので、次の確認まで待つ
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.1)
             if attempt == 0:
-                await self.portal._goto_top()  # Ku-Port 経由で統合認証にログインしてからやり直す
+                await self.portal._goto_top(for_menu=True, force=True)  # Ku-Port 経由で統合認証にログインしてからやり直す
         raise LoginRequired("図書館(工手の泉)に統合認証でログインできませんでした。" + manual_login_instructions())
 
     async def _nav(self, page: Page, action) -> str:
         async with page.expect_navigation(wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS):
             await action()
-        await self.portal._settle(page, 8_000)
         return await self.portal._content(page)
 
     async def _usage_html(self) -> str:

@@ -216,13 +216,26 @@ class Portal:
             pass
 
     @staticmethod
+    async def _wait_ajax_idle(page: Page, timeout: int = 8_000) -> None:
+        """PrimeFaces / jQuery の Ajax キューが空になるまで待つ(networkidle の固定 500ms 待ちを避ける)。"""
+        try:
+            await page.wait_for_function(
+                """() => (!window.jQuery || jQuery.active === 0)
+                    && (!window.PrimeFaces || !PrimeFaces.ajax || !PrimeFaces.ajax.Queue
+                        || PrimeFaces.ajax.Queue.isEmpty())""",
+                timeout=timeout,
+            )
+        except Exception:
+            pass
+
+    @staticmethod
     async def _content(page: Page) -> str:
         # 遷移の途中だと content() が失敗するので、少し待ってやり直す
         for _ in range(20):
             try:
                 return await page.content()
             except Exception:
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.2)
         return await page.content()
 
     async def _is_portal(self, page: Page) -> bool:
@@ -238,27 +251,93 @@ class Portal:
         """本文に画面コード [code] が出るまで待って HTML を返す。"""
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout_ms / 1000
+        marker = f"[{code}]"
         while loop.time() < deadline:
-            html = await self._content(page)
-            if f"[{code}]" in html:
-                await self._settle(page, 5_000)
+            try:
+                state = await page.evaluate(
+                    """([m, lo]) => {
+                        const t = document.documentElement ? document.documentElement.textContent : '';
+                        if (t.includes(m)) return 'ok';
+                        if (t.includes(lo)) return 'out';
+                        return '';
+                    }""",
+                    [marker, LOGGED_OUT_TEXT],
+                )
+            except Exception:
+                state = ""
+            if state == "ok":
+                await self._wait_ajax_idle(page, 5_000)
                 return await self._content(page)
-            if LOGGED_OUT_TEXT in html:
+            if state == "out":
                 raise SessionLost("ポータルから自動ログアウトされました。")
-            await asyncio.sleep(0.5)
+            await asyncio.sleep(0.1)
         found = SCREEN_CODE_RE.search(await self._content(page))
         raise PortalError(f"画面 {code} に遷移できませんでした(現在: {found.group(1) if found else page.url})。")
 
     # ------------------------------------------------------------------ ログイン
 
-    async def _goto_top(self) -> Page:
+    async def _wait_portal_ready(self, page: Page, need_top: bool = True, timeout_s: float = 15.0) -> bool:
+        """Ku-Port の初期画面読み込み完了か、認証画面への遷移まで待つ。ポータルに入れたら True。"""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_s
+        while loop.time() < deadline:
+            url = page.url
+            if "timeout.cgi" in url or "otplogin" in url:
+                return False
+            if "secioss" in url:
+                try:
+                    if await page.locator(
+                        "#username_input:visible, input[type='password']:visible, "
+                        "#otp_send_button:visible, #otp_resend_button:visible"
+                    ).count():
+                        return False
+                except Exception:
+                    pass
+            elif "ku-port" in url:
+                try:
+                    ready = await page.evaluate(
+                        """(needTop) => {
+                            if (!document.getElementById('menuForm:mainMenu')) return false;
+                            if (window.jQuery && jQuery.active !== 0) return false;
+                            if (window.PrimeFaces && PrimeFaces.ajax && PrimeFaces.ajax.Queue
+                                && !PrimeFaces.ajax.Queue.isEmpty()) return false;
+                            if (!needTop) return true;
+                            const d = document.querySelector('.dateDisp');
+                            return !!(d && d.textContent && d.textContent.trim());
+                        }""",
+                        need_top,
+                    )
+                    if ready:
+                        return True
+                except Exception:
+                    pass
+            await asyncio.sleep(0.1)
+        return await self._is_portal(page)
+
+    async def _goto_top(self, *, for_menu: bool = False, force: bool = False) -> Page:
         """トップ画面を開く。セッションが切れていれば自動ログインする。"""
         page = await self._start()
+        if not force and await self._is_portal(page) and not await self._logged_out():
+            if for_menu:
+                return page
+            # すでに Ku-Port にいれば、ヘッダーのロゴでトップに戻る(SAML や大量の静的資産の再読込を避ける)
+            logo = page.locator("a[onclick*='headerForm:logo']")
+            if await logo.count():
+                try:
+                    async with page.expect_response(
+                        lambda r: r.request.method == "POST" and ".xhtml" in r.url, timeout=10_000
+                    ):
+                        await logo.first.dispatch_event("click")
+                    await asyncio.sleep(0.05)
+                    if await self._wait_portal_ready(page, need_top=True, timeout_s=10.0) and not await self._logged_out():
+                        return page
+                except Exception:
+                    pass  # 失敗したら下の通常遷移にフォールバック
         await page.goto(self.url, wait_until="domcontentloaded")
-        await self._settle(page)
-        if await self._is_portal(page):
+        if await self._wait_portal_ready(page, need_top=not for_menu):
             return page
         await self._login(page)
+        await self._wait_portal_ready(page, need_top=not for_menu, timeout_s=10.0)
         return page
 
     async def _login(self, page: Page) -> None:
@@ -318,32 +397,43 @@ class Portal:
                 raise
             except Exception:
                 pass  # 画面遷移中の一時的なエラーは無視して次のループで再確認
-            await asyncio.sleep(0.7)
+            await asyncio.sleep(0.2)
         raise LoginRequired(f"自動ログインがタイムアウトしました(現在: {page.url})。" + manual)
 
     # ------------------------------------------------------------------ 画面遷移
 
     async def _open_menu(self, label: str, code: str) -> Page:
-        """トップから上部メニューの項目(表示文字で指定)を開き、画面 code になるまで待つ。"""
-        page = await self._goto_top()
-        link = page.locator("a.ui-menuitem-link").filter(
-            has=page.locator("span.ui-menuitem-text", has_text=re.compile(rf"^\s*{re.escape(label)}\s*$"))
-        )
-        if not await link.count():
-            raise PortalError(f"メニュー「{label}」が見つかりません。ポータルの画面構成が変わった可能性があります。")
+        """上部メニューの項目(表示文字で指定)を開き、画面 code になるまで待つ。"""
+        page = await self._goto_top(for_menu=True)
         # サブメニューは非表示なので、クリックイベントを直接送る(onclick → フォーム送信で遷移)。
-        # 画面のスクリプトが準備できる前に送ると空振りするので、遷移しなければ押し直す
+        # すでに Ku-Port にいるときはそのままメニューを押し、失敗したらトップを開き直してやり直す
         for attempt in range(3):
-            await link.first.dispatch_event("click")
+            link = page.locator("a.ui-menuitem-link").filter(
+                has=page.locator("span.ui-menuitem-text", has_text=re.compile(rf"^\s*{re.escape(label)}\s*$"))
+            )
+            if not await link.count():
+                if attempt == 0:
+                    page = await self._goto_top(for_menu=True, force=True)
+                    continue
+                raise PortalError(f"メニュー「{label}」が見つかりません。ポータルの画面構成が変わった可能性があります。")
             try:
-                await self._wait_screen(page, code, timeout_ms=12_000)
+                async with page.expect_response(
+                    lambda r: r.request.method == "POST" and ".xhtml" in r.url, timeout=8_000
+                ):
+                    await link.first.dispatch_event("click")
+                await asyncio.sleep(0.05)
+                await self._wait_ajax_idle(page, 5_000)
+            except Exception:
+                pass
+            try:
+                await self._wait_screen(page, code, timeout_ms=10_000)
                 return page
             except SessionLost:
                 raise
             except PortalError:
-                if attempt == 2 or not await self._is_portal(page):
+                if attempt == 2:
                     raise
-                await self._settle(page, 5_000)
+                page = await self._goto_top(for_menu=True, force=True)
         return page
 
     async def _open_dialog(self, page: Page, trigger, dialog_id: str) -> str:
@@ -351,7 +441,7 @@ class Portal:
         await trigger.click()
         dialog = page.locator(f"[id='{dialog_id}'][aria-hidden='false']")
         await dialog.wait_for(state="visible")
-        await self._settle(page, 5_000)
+        await self._wait_ajax_idle(page, 5_000)
         html = await self._content(page)
         try:
             await dialog.locator(".ui-dialog-titlebar-close").first.click()
@@ -409,9 +499,12 @@ class Portal:
             loop = asyncio.get_running_loop()
             deadline = loop.time() + 20
             while loop.time() < deadline:
-                if host in page.url:
-                    await self._settle(page)
-                    if host in page.url:
+                if host in page.url and "Shibboleth.sso" not in page.url:
+                    try:
+                        await page.wait_for_load_state("domcontentloaded", timeout=5_000)
+                    except Exception:
+                        pass
+                    if host in page.url and "Shibboleth.sso" not in page.url:
                         return page
                 try:
                     if "secioss" in page.url and await page.locator(
@@ -420,9 +513,9 @@ class Portal:
                         break
                 except Exception:
                     pass  # SAML の転送中は画面を読めないことがあるので、次の確認まで待つ
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.1)
             if attempt == 0:
-                await self._goto_top()  # Ku-Port 経由で SECIOSS にログインする
+                await self._goto_top(for_menu=True, force=True)  # Ku-Port 経由で SECIOSS にログインする
         raise LoginRequired(f"{host} に統合認証でログインできませんでした(現在: {page.url})。" + manual_login_instructions())
 
     async def _logged_out(self) -> bool:
@@ -455,8 +548,8 @@ class Portal:
             raise PortalError(f"選択欄 {select_id} が見つかりません。画面構成が変わった可能性があります。")
         if result["status"] != "ok":
             raise PortalError(f"「{label}」は選べません。選択肢の例: {', '.join(result['options'])}")
-        await asyncio.sleep(0.5)
-        await self._settle(page, 5_000)
+        await asyncio.sleep(0.1)
+        await self._wait_ajax_idle(page, 5_000)
         # 直前の Ajax でフォームが書き換わり既定値に戻ることがあるので、値が残っているか確認して必要なら選び直す
         current = await page.evaluate(
             "id => { const s = document.getElementById(id); return s ? s.options[s.selectedIndex]?.textContent.trim() : null; }",
@@ -475,8 +568,8 @@ class Portal:
         await box.fill(value)
         await box.dispatch_event("change")
         # change で Ajax が走りフォームが書き換わることがあるので、落ち着くまで待つ
-        await asyncio.sleep(0.5)
-        await self._settle(page, 5_000)
+        await asyncio.sleep(0.1)
+        await self._wait_ajax_idle(page, 5_000)
 
     async def _submit(self, page: Page, button_id: str) -> str:
         """検索・表示ボタンを押し、Ajax の応答と画面の書き換えを待って HTML を返す。"""
@@ -489,8 +582,8 @@ class Portal:
         except Exception:
             # 応答を取りこぼしても、書き換えが落ち着けば結果は読める
             pass
-        await asyncio.sleep(0.8)
-        await self._settle(page, 8_000)
+        await asyncio.sleep(0.05)
+        await self._wait_ajax_idle(page, 8_000)
         html = await self._content(page)
         if LOGGED_OUT_TEXT in html:
             raise SessionLost("ポータルから自動ログアウトされました。")
@@ -532,19 +625,30 @@ class Portal:
             # 画面コードが変わるまで待つ
             loop = asyncio.get_running_loop()
             deadline = loop.time() + NAV_TIMEOUT_MS / 1000
+            before_code = before.group(1) if before else ""
             moved = False
             while loop.time() < deadline:
-                html = await self._content(page)
-                if LOGGED_OUT_TEXT in html:
+                try:
+                    res = await page.evaluate(
+                        r"""([prev, lo]) => {
+                            const t = document.documentElement ? document.documentElement.textContent : '';
+                            if (t.includes(lo)) return 'OUT';
+                            const m = t.match(/\[([A-Z][a-z]{2}\d{3})\]/);
+                            return m && m[1] !== prev ? m[1] : '';
+                        }""",
+                        [before_code, LOGGED_OUT_TEXT],
+                    )
+                except Exception:
+                    res = ""
+                if res == "OUT":
                     raise SessionLost("ポータルから自動ログアウトされました。")
-                now = SCREEN_CODE_RE.search(html)
-                if now and (not before or now.group(1) != before.group(1)):
+                if res:
                     moved = True
                     break
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.1)
             if not moved:
                 raise PortalError(f"成績メニューの「＞」を押しても画面が変わりませんでした(目的: {code})。")
-            await self._settle(page, 5_000)
+            await self._wait_ajax_idle(page, 5_000)
         raise PortalError(f"成績メニューの画面 {code} までたどり着けませんでした。")
 
     async def grades(self) -> str:
@@ -610,7 +714,7 @@ class Portal:
                 await asyncio.sleep(0.5)
             else:
                 raise PortalError("授業アンケートの集計結果を表示できませんでした。")
-            await self._settle(page, 5_000)
+            await self._wait_ajax_idle(page, 5_000)
             charts = await page.evaluate(script) or charts  # 描画が終わってから取り直す(グラフの取りこぼし防止)
             return await self._content(page), charts
         return await self._run(op)
@@ -619,7 +723,7 @@ class Portal:
         """上部メニューの label を開いた画面 code の HTML(アンケート回答・Web申請状況確認・学籍情報照会など)。"""
         async def op():
             page = await self._open_menu(label, code)
-            await self._settle(page, 5_000)
+            await self._wait_ajax_idle(page, 5_000)
             return await self._content(page)
         return await self._run(op)
 
@@ -655,7 +759,7 @@ class Portal:
             await page.locator("li[role='tab'][aria-selected='true']").filter(
                 has=page.locator("a", has_text=self._exact(tab))
             ).wait_for()
-            await self._settle(page, 5_000)
+            await self._wait_ajax_idle(page, 5_000)
             if LOGGED_OUT_TEXT in await self._content(page):
                 raise SessionLost("ポータルから自動ログアウトされました。")
         return page
@@ -680,7 +784,7 @@ class Portal:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + NAV_TIMEOUT_MS / 1000
         while loop.time() < deadline:
-            await asyncio.sleep(0.7)
+            await asyncio.sleep(0.2)
             if LOGGED_OUT_TEXT in await self._content(page):
                 raise SessionLost("ポータルから自動ログアウトされました。")
             try:
@@ -694,7 +798,7 @@ class Portal:
                     break
             except Exception:
                 pass  # 一覧の書き換え中
-        await self._settle(page, 5_000)
+        await self._wait_ajax_idle(page, 5_000)
 
     async def bulletins(
         self, tab: str = "グループ", show_all: bool = False, group: str | None = None, keyword: str | None = None
@@ -746,14 +850,14 @@ class Portal:
             await link.click()
             dialog = page.locator("[id='bsd00702:dialog'][aria-hidden='false']")
             await dialog.wait_for(state="visible")
-            await self._settle(page, 5_000)
+            await self._wait_ajax_idle(page, 5_000)
             result = {"detail": await self._content(page), "files": None, "saved": []}
             attach = dialog.locator(f"button[title='{ATTACH_TITLE}']")
             if (attachments or download_dir) and await attach.count():
                 await attach.first.click()
                 files = page.locator("[id='pkx02201:dialog'][aria-hidden='false']")
                 await files.wait_for(state="visible")
-                await self._settle(page, 5_000)
+                await self._wait_ajax_idle(page, 5_000)
                 result["files"] = await self._content(page)
                 if download_dir:
                     result["saved"] = await self._download_all(page, files, download_dir)
@@ -877,8 +981,8 @@ class Portal:
             if not await clear.count():
                 raise PortalError("「クリア」ボタンが見つかりません。ポータルの画面構成が変わった可能性があります。")
             await clear.first.click()
-            await asyncio.sleep(0.8)
-            await self._settle(page, 8_000)
+            await asyncio.sleep(0.15)
+            await self._wait_ajax_idle(page, 8_000)
             # 授業のほか、予約種別が非表示だと予約済みの教室が空きに見えるので、4種類とも表示対象にする
             for index in range(4):
                 box = page.locator(f"[id='funcForm:hyojiTaisho:{index}']")
@@ -886,7 +990,7 @@ class Portal:
                     await box.locator("xpath=ancestor::div[contains(@class,'ui-chkbox')][1]").locator(
                         ".ui-chkbox-box"
                     ).click()
-                    await self._settle(page, 5_000)
+                    await self._wait_ajax_idle(page, 5_000)
             await self._fill(page, "funcForm:targetDateFrom:targetDateFrom_input", date)
             await self._fill(page, "funcForm:targetDateTo:targetDateTo_input", date)
             # 建物の選択肢はキャンパスで、階は建物で変わるので、上から順に選ぶ

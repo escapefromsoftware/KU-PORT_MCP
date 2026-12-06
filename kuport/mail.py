@@ -133,6 +133,8 @@ class Mail:
         self.portal = portal
         # アカウント → (セッション id, そのときのブラウザの起動時刻)。ブラウザを開き直したら使わない
         self._sessions: dict[str, tuple[str, float]] = {}
+        # (アカウント, セッション id) → フォルダ一覧(フォルダ名→folder_id の解決に使い回す)
+        self._folders_cache: dict[tuple[str, str], list[dict]] = {}
 
     def _sid(self, account: str) -> str | None:
         entry = self._sessions.get(account)
@@ -146,7 +148,6 @@ class Mail:
         page: Page = await self.portal._start()
         for attempt in range(2):
             await page.goto(base + "/", wait_until="domcontentloaded")
-            await self.portal._settle(page, 8_000)
             button = page.locator("a, button", has_text="PC版ログイン")
             if await button.count():
                 await button.first.click()
@@ -157,6 +158,11 @@ class Mail:
                     sid = parse_qs(urlsplit(page.url).query).get("id", [None])[0]
                     if sid:
                         self._sessions[account] = (sid, self.portal._started_at)
+                        # top 画面が裏で走らせる XHR が後続の API 呼び出しとサーバー側で競合するのを防ぐ
+                        try:
+                            await page.goto("about:blank", wait_until="commit")
+                        except Exception:
+                            pass
                         return sid
                 if "otplogin" in page.url:
                     raise LoginRequired("ワンタイムパスワード(多要素認証)が必要です。" + manual_login_instructions())
@@ -175,9 +181,9 @@ class Mail:
                     raise
                 except Exception:
                     pass
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.1)
             if attempt == 0:
-                await self.portal._goto_top()  # Ku-Port 経由で統合認証にログインしてからやり直す
+                await self.portal._goto_top(for_menu=True, force=True)  # Ku-Port 経由で統合認証にログインしてからやり直す
         raise LoginRequired(f"{account}メールに統合認証でログインできませんでした。" + manual_login_instructions())
 
     async def _call(self, account: str, path: str, form: dict | None = None) -> str:
@@ -205,14 +211,24 @@ class Mail:
         raise PortalError(f"{account}メールの応答を読み取れませんでした。")
 
     async def _folder(self, account: str, folder: str) -> dict:
-        folders = parse_folders(await self._call(account, "top_mailfolder", None))
         key = folder.strip().lower()
-        hits = [f for f in folders if (f["name"] or "").lower() == key] or [
-            f for f in folders if (f["path"] or "").lower() == key]
-        if len(hits) != 1:
-            names = ", ".join(f"{f['name']}({f['path']})" for f in folders)
-            raise PortalError(f"フォルダ「{folder}」を1つに決められません。フォルダ: {names}")
-        return hits[0]
+        sid = self._sid(account)
+        folders = self._folders_cache.get((account, sid)) if sid else None
+        for refreshed in (False, True):
+            if folders is None:
+                folders = parse_folders(await self._call(account, "top_mailfolder", None))
+                cur_sid = self._sid(account)
+                if cur_sid:
+                    self._folders_cache[(account, cur_sid)] = folders
+            hits = [f for f in folders if (f["name"] or "").lower() == key] or [
+                f for f in folders if (f["path"] or "").lower() == key]
+            if len(hits) == 1:
+                return hits[0]
+            if refreshed:
+                names = ", ".join(f"{f['name']}({f['path']})" for f in folders)
+                raise PortalError(f"フォルダ「{folder}」を1つに決められません。フォルダ: {names}")
+            folders = None  # 新規フォルダ等の可能性があるので1回だけ取り直す
+        raise PortalError(f"フォルダ「{folder}」を1つに決められません。")
 
     @staticmethod
     def _recipient_column(folder: dict) -> bool:
