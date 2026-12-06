@@ -1144,16 +1144,25 @@ async def submit_lms_report(
     paths = [lmsmod.check_upload(p) for p in (file_paths or [])]
     if len({str(p).casefold() for p in paths}) != len(paths):
         raise ToolError("同じファイルが2回指定されています。")
-    key = _confirm_key("lms_report", material_id=material_id.strip(), course=course,
-                       files=[(str(p), wp.file_fingerprint(p)) for p in paths], answer=answer, comment=comment,
-                       keep_existing_files=keep_existing_files)
-    if confirm_token:
-        _redeem_token(confirm_token, key)
-        return await lms.submit_report(material_id.strip(), course, paths, answer, comment, commit=True,
-                                       keep_existing_files=keep_existing_files)
-    result = await lms.submit_report(material_id.strip(), course, paths, answer, comment, commit=False,
-                                     keep_existing_files=keep_existing_files)
-    return _preview(result, key)
+     fingerprints = [wp.file_fingerprint(p) for p in paths]
+ key = _confirm_key(
+     "lms_report", material_id=material_id.strip(), course=course,
+     files=[(str(p), fp) for p, fp in zip(paths, fingerprints)],
+     answer=answer, comment=comment,
+     keep_existing_files=keep_existing_files,
+ )
+ if confirm_token:
+     _redeem_token(confirm_token, key)
+     return await lms.submit_report(
+         material_id.strip(), course, paths, answer, comment, commit=True,
+         keep_existing_files=keep_existing_files,
+         expected_files=fingerprints,
+     )
+ result = await lms.submit_report(
+     material_id.strip(), course, paths, answer, comment, commit=False,
+     keep_existing_files=keep_existing_files,
+ )
+ return _preview(result, key)
 
 
 @mcp.tool(annotations=READ_ONLY)
