@@ -28,6 +28,9 @@ from playwright.async_api import Page
 from .gdrive import Drive, download_name, is_drive_url, safe_name, save_bytes
 from .portal import NAV_TIMEOUT_MS, ROOT, LoginRequired, Portal, PortalError, manual_login_instructions
 
+import mimetypes
+from .webprint import fingerprint_bytes
+
 HOST = "study.ns.kogakuin.ac.jp"
 BASE = f"https://{HOST}"
 TOP_URL = f"{BASE}/lms/"
@@ -666,8 +669,9 @@ class Lms:
                     "errors": [f for f in files if "error" in f]}
         return await self.portal._run(op)
 
-    async def submit_report(self, material_id: str, course: str | None, files: list[Path], answer: str | None,
-                            comment: str | None, commit: bool, keep_existing_files: bool = False) -> dict:
+     async def submit_report(self, material_id: str, course: str | None, files: list[Path], answer: str | None,
+                         comment: str | None, commit: bool, keep_existing_files: bool = False,
+                         expected_files: list[str] | None = None) -> dict:
         """レポートを提出する。commit=False なら提出画面を読んで内容を確かめるだけ(何も送らない)。
         ファイルを付けて出し直すときは、前に出したファイルを画面の[クリア]と同じ方法で消してから送る
         (Ku-LMS は前のファイルを残したまま新しいファイルを足すため)。keep_existing_files=True なら残す。"""
@@ -681,6 +685,25 @@ class Lms:
             modes = info["answer_modes"]
             if files and "file" not in modes:
                 raise PortalError("このレポートはファイルを付けて提出する形式ではありません(回答欄に書く形式です)。answer を使ってください。")
+                     if expected_files is None or len(expected_files) != len(files):
+             raise PortalError("確認時のファイル情報がありません。確認からやり直してください。")
+
+         uploads = []
+         for f, expected in zip(files, expected_files):
+             with f.open("rb") as stream:
+                 data = stream.read(REPORT_FILE_MAX + 1)
+
+             if fingerprint_bytes(data) != expected:
+                 raise PortalError(
+                     f"確認後に {f.name} の中身が変わったため、"
+                     "提出を中止しました。確認からやり直してください。"
+                 )
+
+             uploads.append({
+                 "name": f.name,
+                 "mimeType": mimetypes.guess_type(f.name)[0] or "application/octet-stream",
+                 "buffer": data,
+             })
             if answer is not None and "text" not in modes:
                 raise PortalError("このレポートには回答欄がありません(ファイルを付けて提出する形式です)。file_paths を使ってください。")
             if not files and answer is None:
@@ -726,8 +749,8 @@ class Lms:
             if replace:
                 for _, fid in existing:
                     await page.evaluate("(id) => delFile(id)", fid)  # 画面の[クリア]と同じ(delFileId を足す)
-            for i, f in enumerate(files):
-                await page.set_input_files(f"input[name='makeFile[{i}]']", str(f))
+                     for i, upload in enumerate(uploads):
+             await page.set_input_files(f"input[name='makeFile[{i}]']", upload)
             # [提出]ボタン(repoSubmit)は確認ダイアログのあとフォームを送るだけなので、同じフォームを直接送る
             async with page.expect_navigation(wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS * 4):
                 await page.evaluate("""() => {
