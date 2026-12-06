@@ -17,6 +17,7 @@ import os
 import re
 import urllib.error
 import urllib.request
+import hashlib
 from pathlib import Path
 from urllib.parse import unquote, urlencode
 
@@ -80,17 +81,30 @@ def download_name(disposition: str, fallback: str) -> str:
 
 
 def save_bytes(dest_dir: Path, name: str, body: bytes) -> tuple[Path, bool]:
-    """dest_dir/name に保存する。同じ名前・同じ大きさのファイルがもうあれば保存せず (そのパス, False) を返す。"""
+    """同じ名前・同じ内容なら再利用し、内容が違えば連番で保存する。"""
     dest_dir.mkdir(parents=True, exist_ok=True)
+    body_hash = hashlib.sha256(body).digest()
+
+    def same_content(path: Path) -> bool:
+        if not path.is_file() or path.stat().st_size != len(body):
+            return False
+
+        file_hash = hashlib.sha256()
+        with path.open("rb") as f:
+            while chunk := f.read(1024 * 1024):
+                file_hash.update(chunk)
+
+        return file_hash.digest() == body_hash
+
     path = dest_dir / name
-    if path.exists() and path.stat().st_size == len(body):
-        return path, False
     i = 2
     while path.exists():
-        path = dest_dir / f"{Path(name).stem} ({i}){Path(name).suffix}"
-        if path.exists() and path.stat().st_size == len(body):
+        if same_content(path):
             return path, False
+
+        path = dest_dir / f"{Path(name).stem} ({i}){Path(name).suffix}"
         i += 1
+
     tmp = path.with_name(path.name + ".part")
     tmp.write_bytes(body)
     os.replace(tmp, path)
