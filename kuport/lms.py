@@ -1,0 +1,779 @@
+"""Ku-LMS(study.ns.kogakuin.ac.jp、富士通の学習管理システム)の課題一覧・お知らせの取得と解析。
+
+- Ku-LMS も統合認証(SECIOSS)の SAML でログインする。Ku-Port と同じブラウザ・プロファイルを使い、
+  Portal.open_sso で開いたあと、Ku-LMS 自身のログイン画面([ログイン] ボタン)を押して SAML に進む。
+- 画面の URL には ";SID=..." のセッション ID が付き、各画面はこの SID を付けて開く。
+- 画面の操作(Lms)と HTML の解析(parse_*)をこのファイルにまとめている。
+- 課題一覧は Ku-LMS の「課題一覧」画面(既定の条件: レポート/テスト/アンケート、実施済を除く)をそのまま読む。
+  画面の読み方は KLPF(https://github.com/SAYUTIM/KLPF、MIT License)の課題リストアップ機能を参考にした。
+- 講義の画面(授業別表示)から、授業ごとの説明文(URL を含む)と教材(資料・レポートなど)を読む。
+  資料の中身は「外部資料」(URL)か、Ku-LMS に置かれたファイルで、ファイルは KLPF の教材一括オープン機能と同じ
+  /lms/srcsSrcl/downloadFile などにフォームを送って取り出す。
+- レポートの提出は、提出画面のフォーム(rptc_form)に回答・ファイル・コメントを入れて送る。テスト・アンケートは
+  開くと実施が始まることがあるので、このファイルでは開かない。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import mimetypes
+import re
+from datetime import datetime, timedelta
+from pathlib import Path
+import os
+from urllib.parse import parse_qs, urlsplit
+
+from bs4 import BeautifulSoup, Tag
+from playwright.async_api import Page
+
+from .gdrive import Drive, download_name, is_drive_url, safe_name, save_bytes
+from .portal import NAV_TIMEOUT_MS, ROOT, LoginRequired, Portal, PortalError, manual_login_instructions
+from .webprint import fingerprint_bytes
+
+HOST = "study.ns.kogakuin.ac.jp"
+BASE = f"https://{HOST}"
+TOP_URL = f"{BASE}/lms/"
+SID_RE = re.compile(r";SID=(\w+)")
+# 課題一覧で、学習支援センターの「講義」(数学・英語・物理の自習用テストが大量にある)を見分ける
+LEARNING_SUPPORT = "学習支援センター"
+NOTICE_LIMITS = (10, 20, 50, 100, 300, 1000)
+# 教材種別のコード(kyozaiTitleLink の2番目の引数)
+MATERIAL_TYPES = {"01": "資料", "02": "レポート", "03": "テスト"}
+OPENABLE_TYPES = ("01", "02")  # テスト・アンケートは開くと実施が始まることがあるので開かない
+URL_RE = re.compile(r"https?://[^\s<>\"'（）()「」『』、，。]+")
+REPORT_FILE_MAX = 20 * 1024 * 1024  # 提出ファイル1つあたり(画面の表示「20MBまで」)
+REPORT_TOTAL_MAX = 100 * 1024 * 1024  # 合計(画面の表示「合計で100MBまで」)
+
+
+def save_root() -> Path:
+    """資料の保存先。KULMS_SAVE_DIR(例: 大学の Google ドライブの同期フォルダ G:/マイドライブ/Ku-LMS)、なければ downloads/lms。"""
+    raw = os.getenv("KULMS_SAVE_DIR", "").strip()
+    return Path(raw).expanduser() if raw else ROOT / "downloads" / "lms"
+
+
+# ------------------------------------------------------------------ 解析
+
+
+def _soup(html: str) -> BeautifulSoup:
+    return BeautifulSoup(html, "html.parser")
+
+
+def _clean(value: str | None) -> str:
+    return re.sub(r"[\s　]+", " ", value or "").strip()
+
+
+def _text(node: Tag | None) -> str:
+    return _clean(node.get_text(" ")) if node else ""
+
+
+def parse_lms_datetime(text: str) -> datetime | None:
+    """「2026/12/06 (日) 23:59」→ datetime。「24:00」は翌日 0:00 として扱う。読めなければ None。"""
+    m = re.search(r"(\d{4})/(\d{1,2})/(\d{1,2})\D+?(\d{1,2}):(\d{2})", text or "")
+    if not m:
+        return None
+    y, mo, d, h, mi = map(int, m.groups())
+    extra = timedelta(days=h // 24)
+    return datetime(y, mo, d, h % 24, mi) + extra
+
+
+def parse_assignments(html: str) -> list[dict]:
+    """課題一覧(klmsKlil)の表 → [{deadline, kind, title, status, course, term, slot, teacher, material_id, material_type}]。"""
+    soup = _soup(html)
+    table = soup.find("table", class_="lms-loga-table")
+    if not table and "課題一覧" in soup.get_text() and re.search(r"(0件|該当する|ありません)", soup.get_text()):
+        return []  # 済んでいない課題が1件もない
+    if not table:
+        raise PortalError("Ku-LMS の課題一覧の表が見つかりませんでした(画面が変わった可能性があります)。")
+    items = []
+    for tr in table.find_all("tr"):
+        tds = tr.find_all("td")
+        if len(tds) < 8:
+            continue  # 見出し行
+        link = tds[2].find("a")
+        m = re.search(r"kyozaiTitleLink\(\s*'([^']*)'\s*,\s*'([^']*)'", (link.get("onclick") if link else "") or "")
+        deadline_text = _text(tds[0])
+        deadline = parse_lms_datetime(deadline_text)
+        items.append({
+            "deadline": deadline.isoformat(timespec="minutes") if deadline else None,
+            "deadline_text": deadline_text if deadline_text not in ("", "-", "‐") else None,
+            "kind": _text(tds[1]),
+            "title": _text(link) or _text(tds[2]),
+            "status": _text(tds[3]),
+            "course": _text(tds[4]),
+            "term": _text(tds[5]),
+            "slot": _text(tds[6]),
+            "teacher": _text(tds[7]),
+            "material_id": m.group(1) if m else None,
+            "material_type": m.group(2) if m else None,
+        })
+    return items
+
+
+def parse_notice_list(html: str) -> dict:
+    """お知らせ一覧(infrInfl)→ {total, items: [{notice_id, category, title, sender, published, until, unread, attachment}]}。"""
+    soup = _soup(html)
+    total = re.search(r"/\s*(\d+)件中", soup.get_text())
+    table = next((t for t in soup.find_all("table") if t.find("th") and "タイトル" in _text(t.find("tr"))), None)
+    items = []
+    for tr in (table.find_all("tr") if table else []):
+        tds = tr.find_all("td")
+        if len(tds) < 6:
+            continue
+        a = tds[1].find("a")
+        m = re.search(r"clickTitle\('([^']+)'", (a.get("onclick") if a else "") or "")
+        until = _text(tds[4])
+        items.append({
+            "notice_id": m.group(1) if m else None,
+            "category": _text(tds[0]),
+            "title": _text(a) or _text(tds[1]),
+            "sender": _text(tds[2]),
+            "published": _text(tds[3]),
+            "until": None if until in ("", "-") else until,
+            "unread": bool(tds[1].find(attrs={"title": "未読"})),
+            "attachment": bool(tds[5].find(attrs={"title": "添付ファイル"})),
+        })
+    return {"total": int(total.group(1)) if total else len(items), "items": items}
+
+
+def parse_notice_detail(html: str) -> dict:
+    """お知らせ詳細(infrInfr)の表(th → td)→ dict。本文は改行を残す。"""
+    soup = _soup(html)
+    table = soup.find("table", class_="lms-form-table")
+    if not table:
+        raise PortalError("Ku-LMS のお知らせ詳細が見つかりませんでした(画面が変わった可能性があります)。")
+    fields: dict[str, str] = {}
+    for th in table.find_all("th"):
+        td = th.find_next_sibling("td")
+        if not td:
+            continue
+        label = _text(th)
+        if label == "内容":
+            for br in td.find_all("br"):
+                br.replace_with("\n")
+            body = td.get_text("")
+            fields[label] = "\n".join(_clean(line) for line in body.splitlines()).strip()
+        else:
+            fields[label] = _text(td)
+    keys = {"発信者": "sender", "分類": "category", "発信日時": "sent", "更新日時": "updated", "タイトル": "title",
+            "関連講義名": "course", "内容": "body", "添付ファイル": "attachments", "公開終了日時": "until"}
+    out = {keys.get(k, k): v for k, v in fields.items() if v not in ("", "-")}
+    if out.get("attachments") == "なし":
+        out.pop("attachments")
+    return out
+
+
+def _multiline(node: Tag | None) -> str:
+    """改行(<br>・段落)を残したテキスト。node は書き換える(解析専用のスープで使う)。"""
+    if node is None:
+        return ""
+    for br in node.find_all("br"):
+        br.replace_with("\n")
+    for el in node.find_all(["p", "div", "li", "tr"]):
+        el.append("\n")
+    lines = [_clean(line) for line in node.get_text("").splitlines()]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
+def _urls(node: Tag | None) -> list[str]:
+    """リンク先と、本文にそのまま書かれた URL(重複なし、出てきた順)。"""
+    found: list[str] = []
+    if node is None:
+        return found
+    for a in node.find_all("a", href=True):
+        if a["href"].startswith(("http://", "https://")):
+            found.append(a["href"].strip())
+    found += [u.rstrip(".,;:") for u in URL_RE.findall(node.get_text(" "))]
+    return list(dict.fromkeys(found))
+
+
+def _breadcrumb(soup: BeautifulSoup) -> list[str]:
+    ul = soup.find("ul", class_="breadCrumb")
+    items = [_text(li) for li in ul.find_all("li", recursive=False)] if ul else []
+    return [x for x in dict.fromkeys(items) if x and x != "HOME"]
+
+
+def parse_courses(html: str) -> list[dict]:
+    """ホーム画面の講義一覧(曜日ごとのカード)→ [{course_id, name, day, period, term, teacher, available}]。"""
+    soup = _soup(html)
+    out = []
+    for box in soup.find_all(class_="lms-daybox"):
+        day = next(iter(box.stripped_strings), "")
+        if not (day.endswith("曜日") or day == "その他"):
+            continue  # 曜日ボックスの中の入れ子
+        for card in box.find_all(class_="lms-card"):
+            info = card.find(class_="courseCardInfo")
+            term = _text(info.find(class_="term")) if info else ""
+            period = _clean(info.get_text(" ").replace(term, "")) if info else ""
+            user = card.find(class_="lms-carduser")
+            for tag in user.find_all(class_="private2") if user else []:
+                tag.decompose()  # 「利用不可」
+            a = card.find("a", onclick=re.compile(r"formSubmit\("))
+            m = re.search(r"formSubmit\('([^']+)'", a["onclick"]) if a else None
+            out.append({
+                "course_id": m.group(1) if m else None,
+                "name": _text(card.find(class_="lms-cardname")),
+                "day": day.replace("曜日", ""),
+                "period": period or None,
+                "term": term or None,
+                "teacher": _text(user) or None,
+                "available": bool(m),
+            })
+    return out
+
+
+def parse_course_page(html: str) -> dict:
+    """講義の画面(授業別表示)→ {course, lessons: [{title, date, until, attendance, description, urls, materials}]}。
+    materials: [{material_id, kind(資料/レポート/テスト/アンケート), title, until, status, openable}]。"""
+    soup = _soup(html)
+    crumbs = _breadcrumb(soup)
+    table = soup.find("table", class_="lms-corscoll-table")
+    if not table:
+        if "授業が登録されていません" in soup.get_text():
+            return {"course": crumbs[-1] if crumbs else None, "lessons": []}
+        raise PortalError("Ku-LMS の講義の画面(授業・教材)が読めませんでした(画面が変わった可能性があります)。")
+    lessons = []
+    for tr in table.find_all("tr", class_="accordionHeader"):
+        tds = tr.find_all("td", recursive=False)
+        lesson = {
+            "title": _text(tr.find(class_="courseFolderName")) or _text(tds[0] if tds else None),
+            "date": _nz(_text(tds[2])) if len(tds) > 2 else None,
+            "until": _nz(_text(tds[1])) if len(tds) > 1 else None,
+            "attendance": _nz(_text(tds[3])) if len(tds) > 3 else None,
+            "description": "",
+            "urls": [],
+            "materials": [],
+        }
+        body = tr.find_next_sibling("tr")
+        if body is not None and "kyozaiHidden" in (body.get("class") or []):
+            inner = body.find("table")
+            if inner is not None:
+                inner = inner.extract()
+                lesson["materials"] = _parse_material_rows(inner)
+            lesson["urls"] = _urls(body)
+            lesson["description"] = _multiline(body)
+        lessons.append(lesson)
+    return {"course": crumbs[-1] if crumbs else None, "lessons": lessons}
+
+
+def _nz(value: str) -> str | None:
+    return None if value in ("", "-", "‐", "－") else value
+
+
+def _parse_material_rows(table: Tag) -> list[dict]:
+    items = []
+    for td in table.find_all("td", class_="kyozaititleCell"):
+        row = td.parent
+        cells = row.find_all("td")
+        icon = td.find("i", title=True)
+        oc = " ".join(a.get("onclick", "") for a in row.find_all("a", onclick=True))
+        m = re.search(r"(?:kyozaiTitleLink|jisshiJyotaiLink)\(\s*'([^']+)'\s*,\s*'([^']*)'", oc)
+        link = td.find("a", onclick=re.compile(r"kyozaiTitleLink"))
+        items.append({
+            "material_id": td.get("id") or (m.group(1) if m else None),
+            "kind": icon["title"] if icon else MATERIAL_TYPES.get(m.group(2) if m else "", None),
+            "title": _text(link) or _text(td),
+            "until": _nz(_text(cells[-2])) if len(cells) >= 3 else None,
+            "status": _text(cells[-1]) if len(cells) >= 3 else None,
+            "openable": bool(link) and bool(m) and m.group(2) in OPENABLE_TYPES,
+        })
+    return items
+
+
+def parse_material(html: str) -> dict:
+    """資料の画面(srcsSrcl)→ {title, course, lesson, items: [{name, kind, type(link/file/reference), url|file_id, ...}]}。"""
+    soup = _soup(html)
+    form = soup.find(id="srcl_form")
+    if not form:
+        raise PortalError("Ku-LMS の資料の画面が読めませんでした(画面が変わった可能性があります)。")
+    crumbs = _breadcrumb(soup)
+    items = []
+    for td in form.find_all("td", attrs={"data-label": "資料名"}):
+        row = td.parent
+        icon = td.find("i", title=True)
+        cell = lambda label: _nz(_text(row.find("td", attrs={"data-label": label})))  # noqa: E731
+        item: dict = {"name": _text(td), "kind": icon["title"] if icon else None, "status": cell("ステータス"),
+                      "registered": cell("登録日"), "first_viewed": cell("初回参照日")}
+        for a in td.find_all("a", onclick=True):
+            oc = a["onclick"]
+            if m := re.search(r"openWindow\('([^']+)'", oc):
+                query = parse_qs(urlsplit(m.group(1)).query)
+                item.update(type="link", url=(query.get("fileurl") or [None])[0])
+                break
+            if m := re.search(r"downloadFile\(\s*'([^']+)'\s*,\s*'([^']*)'", oc):
+                item.update(type="file", file_id=m.group(1), syosai_id=m.group(2))
+                break
+            if m := re.search(r"openReference\(\s*'([^']+)'(?:\s*,\s*(true|false))?", oc):
+                item.update(type="reference", file_id=m.group(1), office=m.group(2) == "true")
+                break
+        nxt = row.find_next_sibling("tr")
+        if nxt is not None and "lms-Continued-tr" in (nxt.get("class") or []):
+            desc = nxt.find("p") or nxt
+            item["description"] = _multiline(desc) or None
+            item["description_urls"] = _urls(desc)
+        items.append(item)
+    return {"title": crumbs[-1] if crumbs else None, "course": crumbs[0] if crumbs else None,
+            "lesson": crumbs[1] if len(crumbs) > 2 else None, "items": items}
+
+
+def lesson_folder(course_html: str, material_id: str | None = None, lesson: str | None = None) -> str | None:
+    """講義の画面での授業(回)の順番を付けたフォルダ名(例: 「03 第2回 if文…」)。material_id を含む授業か、
+    タイトルが lesson の授業を探す。見つからなければ None。"""
+    for i, item in enumerate(parse_course_page(course_html)["lessons"], 1):
+        if (material_id and any(m["material_id"] == material_id for m in item["materials"])) or (
+                lesson and _clean(lesson) == item["title"]):
+            return safe_name(f"{i:02d} {item['title']}")
+    return None
+
+
+def _shown(node: Tag | None) -> bool:
+    return node is not None and not re.search(r"display\s*:\s*none", node.get("style") or "")
+
+
+def parse_report(html: str) -> dict:
+    """レポートの提出画面(rptsRptc)→ 提出期間・状況・課題文・回答方法・今の回答など。"""
+    soup = _soup(html)
+    form = soup.find(id="rptc_form")
+    if not form:
+        raise PortalError("Ku-LMS のレポートの画面が読めませんでした(画面が変わった可能性があります)。")
+    crumbs = _breadcrumb(soup)
+    fields: dict[str, str] = {}
+    head = form.find("table", class_="lms-form-table")
+    for th in head.find_all("th") if head else []:
+        td = th.find_next_sibling("td")
+        if td:
+            fields[_text(th)] = _text(td)
+    period = fields.get("提出期間", "")
+    dates = re.findall(r"\d{4}/\d{1,2}/\d{1,2}\D+?\d{1,2}:\d{2}", period)
+    deadline = parse_lms_datetime(dates[-1]) if dates else None
+    subject = form.find(id="HTMLEditor_subject")
+    text_box, file_box = form.find(id="text_input"), form.find(id="file_input")
+    modes = [name for name, box in (("text", text_box), ("file", file_box)) if _shown(box)]
+    answer = form.find("textarea", attrs={"name": "answer"})
+    note = form.find("textarea", attrs={"name": "note"})
+    existing, existing_ids = [], []
+    if file_box is not None:
+        for a in file_box.find_all("a"):
+            fid = re.search(r"formDownload\('([^']+)'\)", a.get("onclick") or "")
+            if _text(a):
+                existing.append(_text(a))
+                existing_ids.append(fid.group(1) if fid else None)
+    return {
+        "title": crumbs[-1] if crumbs else None,
+        "course": crumbs[0] if crumbs else None,
+        "lesson": crumbs[1] if len(crumbs) > 2 else None,
+        "period": period or None,
+        "deadline": deadline.isoformat(timespec="minutes") if deadline else None,
+        "status": fields.get("状況"),
+        "correction": fields.get("提出後の訂正"),
+        "task": _multiline(subject),
+        "task_urls": _urls(subject),
+        "answer_modes": modes,  # text: 回答欄に書く / file: ファイルを付ける
+        "current_answer": answer.get_text() if answer is not None and answer.get_text().strip() else None,
+        "current_comment": note.get_text() if note is not None and note.get_text().strip() else None,
+        "existing_files": existing,
+        "existing_file_ids": existing_ids,  # 画面の[クリア](delFile)に渡す ID
+        "max_files": len(form.find_all("input", attrs={"type": "file", "name": re.compile(r"^makeFile\[")})),
+        "can_submit": bool(form.find("button", onclick=re.compile(r"repoSubmit"))),
+        "message": _text(soup.find(class_="messageArea")) or None,
+    }
+
+
+def check_upload(file_path: str) -> Path:
+    raw = (file_path or "").strip().strip('"')
+    if raw.startswith(("\\\\", "//")):
+        raise PortalError("ネットワーク上のパス(\\\\サーバー\\共有)は使えません。この PC のファイルを指定してください。")
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        raise PortalError(f"ファイルはフルパスで指定してください: {file_path}")
+    path = path.resolve()
+    if not path.is_file():
+        raise PortalError(f"ファイルが見つかりません: {file_path}")
+    size = path.stat().st_size
+    if size == 0 or size > REPORT_FILE_MAX:
+        raise PortalError(f"{path.name} の大きさが範囲外です({size} バイト。1 バイト〜20MB)。")
+    return path
+
+
+# ------------------------------------------------------------------ 画面操作
+
+
+class Lms:
+    def __init__(self, portal: Portal) -> None:
+        self.portal = portal
+        self._course_html: str | None = None  # _open_material で最後に開いた講義の画面
+        # 教材 ID → 講義名。課題一覧の画面はサーバーの応答に25秒ほどかかるので、一度分かった講義は講義の画面から開く
+        self._course_of: dict[str, str] = {}
+
+    async def _logged_in_page(self) -> Page:
+        """Ku-LMS にログインしたページを返す。SECIOSS が未ログインなら Ku-Port 経由で自動ログインしてやり直す。"""
+        for attempt in range(2):
+            page = await self.portal.open_sso(TOP_URL, HOST)
+            if "lginLgir" in page.url or "/error/" in page.url:
+                if "/error/" in page.url:
+                    page = await self.portal.open_sso(TOP_URL, HOST)
+                button = page.locator("form[action*='gakuninForward'] [name='loginButton']")
+                if await button.count():
+                    await button.first.click()
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + 30
+                while loop.time() < deadline:
+                    if HOST in page.url and "lginLgir" not in page.url and "/error/" not in page.url:
+                        break
+                    if "secioss" in page.url and await page.locator(
+                        "#username_input:visible, input[type='password']:visible"
+                    ).count():
+                        break
+                    await asyncio.sleep(0.5)
+            if HOST in page.url and "lginLgir" not in page.url and "/error/" not in page.url and SID_RE.search(page.url):
+                await self.portal._settle(page)
+                return page
+            if attempt == 0:
+                await self.portal._goto_top()  # Ku-Port 経由で SECIOSS にログインしてから、もう一度開く
+        raise LoginRequired(f"Ku-LMS にログインできませんでした(現在: {page.url})。" + manual_login_instructions())
+
+    @staticmethod
+    def _sid(page: Page) -> str:
+        m = SID_RE.search(page.url)
+        if not m:
+            raise PortalError("Ku-LMS のセッション ID が見つかりませんでした。")
+        return m.group(1)
+
+    async def _goto(self, page: Page, path: str, wait_for: str | None = None) -> str:
+        """SID を付けて path を開く。wait_for(CSS セレクタ)があれば、それが現れるまで待つ
+        (課題一覧などは読み込み後に JavaScript で表を描くため)。"""
+        await page.goto(f"{BASE}{path};SID={self._sid(page)}", wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
+        if not wait_for:
+            await self.portal._settle(page)
+        if "/error/" in page.url or "lginLgir" in page.url:
+            raise PortalError(f"Ku-LMS の画面を開けませんでした(現在: {page.url.split(';')[0]})。")
+        if wait_for:
+            # 課題一覧の表は、読み込み後の通信(サーバーの応答に25秒ほどかかる)で描かれるので、表そのものを待つ
+            try:
+                await page.wait_for_selector(wait_for, state="attached", timeout=60_000)
+            except Exception:
+                pass  # 0件のときなど表が出ない画面もあるので、解析側で判断する
+        return await self.portal._content(page)
+
+    async def _eval_nav(self, page: Page, script: str, url_part: str) -> str:
+        """画面の JavaScript(フォーム送信)を実行し、url_part を含む画面に移るまで待って HTML を返す。"""
+        async with page.expect_navigation(url=re.compile(re.escape(url_part)), wait_until="domcontentloaded",
+                                          timeout=NAV_TIMEOUT_MS):
+            await page.evaluate(script)
+        await self.portal._settle(page)
+        return await self.portal._content(page)
+
+    async def assignments(self) -> list[dict]:
+        async def op():
+            page = await self._logged_in_page()
+            items = parse_assignments(await self._goto(page, "/lms/klmsKlil/", "table.lms-loga-table tr td"))
+            self._remember(items)
+            return items
+        return await self.portal._run(op)
+
+    def _remember(self, items: list[dict]) -> None:
+        for a in items:
+            if a.get("material_id") and a.get("course"):
+                self._course_of[a["material_id"]] = a["course"]
+
+    async def _notice_list_page(self, limit: int) -> tuple[Page, str]:
+        page = await self._logged_in_page()
+        if "homeHoml" not in page.url:
+            await self._goto(page, "/lms/homeHoml/")
+        html = await self._eval_nav(page, "openInfrInfl('00')", "/lms/infrInfl/")
+        if limit != 10:
+            # 表示件数を変えてページを読み直す(画面の「n件表示」と同じフォームを送る)
+            html = await self._eval_nav(page, f"""(() => {{
+                const f = document.getElementById('list_form_pager');
+                f.querySelector("[name='limit']").value = '{limit}';
+                f.querySelector("[name='page']").value = '1';
+                f.submit();
+            }})()""", "/lms/infrInfl/")
+        return page, html
+
+    async def notices(self, limit: int = 20) -> dict:
+        size = next((n for n in NOTICE_LIMITS if n >= limit), NOTICE_LIMITS[-1])
+
+        async def op():
+            _, html = await self._notice_list_page(size)
+            data = parse_notice_list(html)
+            data["items"] = data["items"][:limit]
+            return data
+        return await self.portal._run(op)
+
+    async def notice_detail(self, notice_id: str) -> dict:
+        if not re.fullmatch(r"[A-Za-z0-9]+", notice_id or ""):
+            raise PortalError("notice_id はお知らせ一覧の notice_id(例: INF0000010270502)を指定してください。")
+
+        async def op():
+            page, _ = await self._notice_list_page(10)
+            html = await self._eval_nav(page, f"clickTitle('{notice_id}')", "/lms/infrInfr/")
+            detail = parse_notice_detail(html)
+            detail["notice_id"] = notice_id
+            return detail
+        return await self.portal._run(op)
+
+    # -------------------------------------------------------------- 講義・教材・レポート
+
+    async def _home(self) -> tuple[Page, str]:
+        page = await self._logged_in_page()
+        return page, await self._goto(page, "/lms/homeHoml/", ".lms-card")
+
+    async def courses(self) -> list[dict]:
+        async def op():
+            _, html = await self._home()
+            return parse_courses(html)
+        return await self.portal._run(op)
+
+    @staticmethod
+    def find_course(courses: list[dict], course: str) -> dict:
+        """講義 ID(KOG…)か講義名(完全一致を優先し、なければ部分一致)から1つの講義を選ぶ。"""
+        key = _clean(course)
+        usable = [c for c in courses if c["course_id"]]
+        hits = [c for c in usable if c["course_id"] == key] or [c for c in usable if c["name"] == key] \
+            or [c for c in usable if key.casefold() in c["name"].casefold()]
+        if len(hits) == 1:
+            return hits[0]
+        if not hits:
+            raise PortalError(f"「{course}」に当たる講義が Ku-LMS の講義一覧にありません(list_lms_courses で確認してください)。")
+        names = "、".join(f"{c['name']}({c['term'] or ''} {c['course_id']})" for c in hits[:10])
+        raise PortalError(f"「{course}」に当たる講義が複数あります: {names}。course_id で指定してください。")
+
+    async def _open_course(self, course: str) -> tuple[Page, str, dict]:
+        page, home = await self._home()
+        info = self.find_course(parse_courses(home), course)
+        html = await self._eval_nav(page, f"formSubmit('{info['course_id']}')", "LinkKougi")
+        return page, html, info
+
+    async def course_materials(self, course: str) -> dict:
+        async def op():
+            _, html, info = await self._open_course(course)
+            data = parse_course_page(html)
+            data.update(course_id=info["course_id"], course=info["name"], term=info["term"],
+                        slot=f"{info['day']}{info['period'] or ''}", teacher=info["teacher"])
+            return data
+        return await self.portal._run(op)
+
+    async def _open_material(self, material_id: str, course: str | None) -> tuple[Page, str, str]:
+        """教材を開く。course があれば講義の画面から、なければ課題一覧(未済のレポートなど)から開く。"""
+        if not re.fullmatch(r"[A-Z]{3}\d{10,}", material_id or ""):
+            raise PortalError("material_id は list_lms_materials / list_lms_assignments の material_id(例: SRY0000002550556)を指定してください。")
+        self._course_html = None
+        pattern = rf"kyozaiTitleLink\(\s*'{material_id}'\s*,\s*'(\d+)'"
+        m = None
+        known = course or self._course_of.get(material_id)
+        if known:
+            try:
+                page, src, info = await self._open_course(known)
+                self._course_html = src
+                m = re.search(pattern, src)
+                if m:
+                    self._course_of[material_id] = info["name"]
+            except LoginRequired:
+                raise
+            except PortalError:
+                if course:
+                    raise
+                # 覚えていた講義名で開けなかったら(同じ名前の講義が複数あるなど)、課題一覧から開く
+        if m is None and not course:
+            page = await self._logged_in_page()
+            src = await self._goto(page, "/lms/klmsKlil/", "table.lms-loga-table tr td")
+            self._remember(parse_assignments(src))
+            m = re.search(pattern, src)
+        if not m:
+            where = "この講義の教材" if course else "課題一覧(未済のレポート・テストなど)"
+            hint = "" if course else "資料や提出済みのレポートは course(講義名か講義 ID)も指定してください。"
+            raise PortalError(f"{material_id} は{where}にないか、公開が終わっていて開けません。{hint}")
+        kind = m.group(1)
+        if kind not in OPENABLE_TYPES:
+            raise PortalError(f"{material_id} は{MATERIAL_TYPES.get(kind, 'テスト・アンケートなど')}です。開くと実施が始まることがあるので、"
+                              "このツールでは開きません。Ku-LMS の画面で利用者が開いてください。")
+        html = await self._eval_nav(page, f"kyozaiTitleLink('{material_id}','{kind}')", "yozaiTitle")
+        return page, html, kind
+
+    async def _download(self, page: Page, item: dict, dest_dir: Path) -> Path:
+        """Ku-LMS に置かれた資料ファイルを、資料の画面のフォーム(srcl_form)と同じ内容で取り出して保存する。"""
+        fields = await page.evaluate(
+            "() => Object.fromEntries(new FormData(document.getElementById('srcl_form')))")
+        fields["fileId"] = item["file_id"]
+        if item.get("syosai_id"):
+            fields["syosaiId"] = item["syosai_id"]
+        if item["type"] == "file":
+            action = "downloadFile"
+        else:
+            action = "downloadOffice" if item.get("office") else "downloadImage"
+        resp = await page.request.post(f"{BASE}/lms/srcsSrcl/{action};SID={self._sid(page)}", form=fields,
+                                       timeout=NAV_TIMEOUT_MS * 4)
+        ctype = resp.headers.get("content-type", "")
+        if not resp.ok or ctype.startswith("text/html"):
+            raise PortalError(f"「{item['name']}」をダウンロードできませんでした(HTTP {resp.status}, {ctype or '種類不明'})。")
+        name = download_name(resp.headers.get("content-disposition", ""), item["name"])
+        path, _ = save_bytes(dest_dir, name, await resp.body())
+        return path
+
+    async def material(self, material_id: str, course: str | None = None, download_dir: Path | None = None) -> dict:
+        """教材を開く。資料のファイルは download_dir/<講義名>/<番号 授業(回)>/ に保存する。資料に複数のファイルがあるときは
+        さらに資料名のフォルダを作る(download_dir が None なら保存しない)。"""
+        async def op():
+            page, html, kind = await self._open_material(material_id, course)
+            if kind == "02":
+                data = parse_report(html)
+            else:
+                data = parse_material(html)
+                if download_dir is not None:
+                    dest = download_dir / safe_name(data["course"], "その他")
+                    lesson = (lesson_folder(self._course_html, material_id=material_id) if self._course_html else None) \
+                        or (safe_name(data["lesson"]) if data.get("lesson") else None)
+                    if lesson:
+                        dest = dest / lesson
+                    if len(data["items"]) > 1:
+                        dest = dest / safe_name(data["title"], material_id)
+                    drive = Drive(page)
+                    for item in data["items"]:
+                        try:
+                            if item.get("type") in ("file", "reference"):
+                                item["saved"] = [str(await self._download(page, item, dest))]
+                            elif item.get("type") == "link" and is_drive_url(item.get("url")):
+                                files = await drive.save(item["url"], dest, item["name"])
+                                item["saved"] = [f["path"] for f in files if "path" in f]
+                                if errs := [f"{f['name']}: {f['error']}" for f in files if "error" in f]:
+                                    item["download_error"] = " / ".join(errs)
+                        except PortalError as e:  # LoginRequired も含む
+                            item["download_error"] = str(e)
+            return {"material_id": material_id, "kind": MATERIAL_TYPES[kind], **data}
+        return await self.portal._run(op)
+
+    async def save_link(self, url: str, course: str | None, download_dir: Path, lesson: str | None = None) -> dict:
+        """授業の説明文や課題文にある Google ドライブ・ドキュメントのリンクの中身を download_dir/<講義名>/<番号 授業(回)>/ に
+        保存する(lesson を省略したときは講義名のフォルダの直下)。"""
+        if not is_drive_url(url):
+            raise PortalError("Google ドライブ・Google ドキュメントのリンクだけ保存できます。")
+
+        async def op():
+            name, sub = course or "その他", None
+            if course and lesson:
+                _, chtml, info = await self._open_course(course)
+                name = info["name"]
+                sub = lesson_folder(chtml, lesson=lesson)
+                if sub is None:
+                    raise PortalError(f"「{lesson}」という授業が {name} にありません(list_lms_materials の title を指定してください)。")
+            elif course and re.fullmatch(r"KOG\d+", course.strip()):
+                _, home = await self._home()
+                name = self.find_course(parse_courses(home), course)["name"]
+            dest = download_dir / safe_name(name, "その他")
+            if sub:
+                dest = dest / sub
+            page = await self.portal._start()
+            files = await Drive(page).save(url, dest, "")
+            return {"url": url, "course": name, "saved": [f for f in files if "path" in f],
+                    "errors": [f for f in files if "error" in f]}
+        return await self.portal._run(op)
+
+    async def submit_report(self, material_id: str, course: str | None, files: list[Path], answer: str | None,
+                            comment: str | None, commit: bool, keep_existing_files: bool = False,
+                            expected_files: list[str] | None = None) -> dict:
+        """レポートを提出する。commit=False なら提出画面を読んで内容を確かめるだけ(何も送らない)。
+        ファイルを付けて出し直すときは、前に出したファイルを画面の[クリア]と同じ方法で消してから送る
+        (Ku-LMS は前のファイルを残したまま新しいファイルを足すため)。keep_existing_files=True なら残す。"""
+        async def op():
+            page, html, kind = await self._open_material(material_id, course)
+            if kind != "02":
+                raise PortalError(f"{material_id} はレポートではありません。")
+            info = parse_report(html)
+            if not info["can_submit"]:
+                raise PortalError("このレポートの画面に[提出]ボタンがありません(提出できない状態です)。")
+            modes = info["answer_modes"]
+            if files and "file" not in modes:
+                raise PortalError("このレポートはファイルを付けて提出する形式ではありません(回答欄に書く形式です)。answer を使ってください。")
+            if answer is not None and "text" not in modes:
+                raise PortalError("このレポートには回答欄がありません(ファイルを付けて提出する形式です)。file_paths を使ってください。")
+            if not files and answer is None:
+                need = "file_paths(提出するファイル)" if modes == ["file"] else "answer(回答)"
+                raise PortalError(f"提出する内容がありません。{need}を指定してください。")
+            existing = list(zip(info["existing_files"], info["existing_file_ids"]))
+            replace = bool(files) and not keep_existing_files and bool(existing)
+            if replace and not all(fid for _, fid in existing):
+                raise PortalError("前に出したファイルの ID が画面から読めなかったので、置き換えられません(画面が変わった可能性があります)。")
+            kept = 0 if replace or not files else len(existing)
+            if len(files) + kept > info["max_files"]:
+                raise PortalError(f"ファイルは前に出したものと合わせて {info['max_files']} 個までです"
+                                  f"(前のファイル {kept} 個 + 新しいファイル {len(files)} 個)。")
+            if sum(f.stat().st_size for f in files) > REPORT_TOTAL_MAX:
+                raise PortalError("ファイルの合計が 100MB を超えています。")
+            deadline = datetime.fromisoformat(info["deadline"]) if info["deadline"] else None
+            preview = {
+                "material_id": material_id,
+                "title": info["title"], "course": info["course"], "lesson": info["lesson"],
+                "period": info["period"], "status": info["status"], "correction": info["correction"],
+                "files": [{"name": f.name, "path": str(f), "bytes": f.stat().st_size} for f in files],
+                "answer": answer, "comment": comment,
+                "current_answer": info["current_answer"], "existing_files": info["existing_files"],
+                "removed_files": [name for name, _ in existing] if replace else [],
+            }
+            warnings = []
+            if replace:
+                warnings.append(f"前に出したファイル {len(existing)} 個を消して、新しいファイルに置き換えます。")
+            elif files and existing:
+                warnings.append(f"前に出したファイル {len(existing)} 個は残したまま、新しいファイルを足します。")
+            if deadline and deadline < datetime.now():
+                warnings.append("提出期間の終わりを過ぎています(画面に[提出]ボタンはあります)。")
+            if info["status"] not in (None, "未提出", "未参照", "一時保存"):
+                warnings.append(f"状況は「{info['status']}」です。提出すると前の提出内容を訂正(上書き)します(提出後の訂正: {info['correction']})。")
+            if warnings:
+                preview["warnings"] = warnings
+            if not commit:
+                return preview
+            if expected_files is None or len(expected_files) != len(files):
+                raise PortalError("確認時のファイル情報がありません。確認からやり直してください。")
+            uploads = []
+            for f, expected in zip(files, expected_files):
+                with f.open("rb") as stream:
+                    data = stream.read(REPORT_FILE_MAX + 1)
+                if fingerprint_bytes(data) != expected:
+                    raise PortalError(f"確認後に {f.name} の中身が変わったため、提出を中止しました。確認からやり直してください。")
+                uploads.append({
+                    "name": f.name,
+                    "mimeType": mimetypes.guess_type(f.name)[0] or "application/octet-stream",
+                    "buffer": data,
+                })
+            if answer is not None:
+                await page.fill("textarea[name='answer']", answer)
+            if comment is not None:
+                await page.fill("textarea[name='note']", comment)
+            if replace:
+                for _, fid in existing:
+                    await page.evaluate("(id) => delFile(id)", fid)  # 画面の[クリア]と同じ(delFileId を足す)
+            for i, upload in enumerate(uploads):
+                await page.set_input_files(f"input[name='makeFile[{i}]']", upload)
+            # [提出]ボタン(repoSubmit)は確認ダイアログのあとフォームを送るだけなので、同じフォームを直接送る
+            async with page.expect_navigation(wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS * 4):
+                await page.evaluate("""() => {
+                    const f = document.getElementById('rptc_form');
+                    f.action = f.action.replace(/\\/lms\\/rptsRptc\\/[^;]*/, '/lms/rptsRptc/entryReport');
+                    f.submit();
+                }""")
+            await self.portal._settle(page)
+            after = await self.portal._content(page)
+            soup = _soup(after)
+            errors = [_text(e) for e in soup.select(".messageArea, .lms-error, .error, .errorMessage") if _text(e)]
+            result = dict(
+                preview,
+                submitted=None,
+                submission_result="sent_unverified",
+                page=page.url.split(";")[0],
+                message=" / ".join(dict.fromkeys(errors)) or None,
+                next_step=(
+                    "提出操作は行いましたが、受付の成否は未確認です。"
+                    "自動で再送せず、Ku-LMSで提出内容を確認してください。"
+                ),
+            )
+            # 提出後の状況を課題一覧(または講義)から開き直して確かめる
+            try:
+                _, again, _ = await self._open_material(material_id, course or self._course_of.get(material_id)
+                                                        or info["course"])
+                result["status_after"] = parse_report(again)["status"]
+            except Exception as e:  # 提出済みで課題一覧から消えた場合など
+                result["status_after"] = None
+                result["status_check"] = f"提出後の状況を確かめられませんでした: {str(e)[:120]}"
+            return result
+        return await (self.portal._run_once(op) if commit else self.portal._run(op))
+

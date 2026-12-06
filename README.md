@@ -36,6 +36,25 @@ Ku-Port には API がないため、Playwright で Microsoft Edge（または G
 | `read_student_handbook(document, year?, keyword?, page?)` | 便覧の PDF を検索・読む（卒業・進級条件、履修登録、GPA、カリキュラム表など）。PDF と抜き出した文字は `downloads/handbook/` に保存して使い回す |
 | `get_daily_brief(date?, include_buses?)` | 1日のまとめ（その曜日の授業・時間割変更・バスと学習支援の予約・図書館の開館・ICT の停止予定）。授業が八王子と新宿にまたがる日は移動の向きとバスの便も付ける |
 
+### Ku-LMS（課題・お知らせ・資料・レポート提出）
+
+| ツール | 内容 |
+|---|---|
+| `list_lms_assignments(days?, include_no_deadline?, include_learning_support?)` | Ku-LMS の課題一覧から、済んでいないレポート・テスト・アンケートを期限の近い順に（残り時間つき）。`days` で何日以内に期限が来るものだけにする。学習支援センターの自習用テストと期限のないものは既定で除く |
+| `list_lms_notices(limit?, unread_only?)` | Ku-LMS のお知らせ一覧（担当教員からの連絡・レポート提出期限通知など。本文なし） |
+| `read_lms_notice(notice_id)` | お知らせの本文（開くと既読になる） |
+| `list_lms_courses()` | 講義一覧（今年度、曜日・時限・期・担当、`course_id`） |
+| `list_lms_materials(course)` | 講義の「授業・教材」。授業（回）ごとの説明文とその中の URL、教材（資料・レポートなど）の一覧と状況。`course` は講義名か `course_id` |
+| `get_lms_material(material_id, course?, download?)` | 教材を開く。資料は、Ku-LMS に置かれたファイルと、Google ドライブ・ドキュメントのリンク先（フォルダなら中のファイル）を大学の Google アカウントで取り出して `<保存先>/<講義名>/<番号 授業回>/` に保存する（ファイルが複数ある資料はさらに資料名のフォルダ）。レポートは提出期間・状況・課題文・回答方法（回答欄 / ファイル）を返す。テスト・アンケートは開かない |
+| `save_lms_link(url, course?, lesson?)` | 授業の説明文や課題文にある Google ドライブ・ドキュメントのリンク先を `<保存先>/<講義名>/<番号 授業回>/` に保存する |
+| `submit_lms_report(material_id, course?, file_paths?, answer?, comment?, confirm_token?)` | レポートを提出する（2段階）。ファイル（5個・1つ20MB・合計100MBまで）か回答欄の文章を送る |
+
+Ku-LMS も統合認証なので、Ku-Port と同じ ID・パスワード・ブラウザのプロファイルでログインします。
+課題一覧の読み方と資料ファイルの取り出し方は [KLPF](https://github.com/SAYUTIM/KLPF)（MIT License）の課題リストアップ・教材一括オープン機能を参考にしました。
+`get_daily_brief` にも、3日以内に期限が来る Ku-LMS の課題（`lms_due_soon`）が入ります。
+資料の保存先は `.env` の `KULMS_SAVE_DIR` です（省略時は `downloads/lms/`）。Google ドライブ for desktop で同期している大学のドライブのフォルダ（例: `G:\マイドライブ\Ku-LMS`）にすると、保存した資料がそのまま大学のドライブに入ります。
+Google ドライブのリンク先は Ku-Port と同じブラウザのプロファイルで大学の Google アカウント（`@g.kogakuin.jp`）にログインして取り出します。ログインが切れているときは `.env` の `KULMS_GOOGLE_ACCOUNT` に書いたアカウントでログインし直し、書いていなければ Google のアカウント選択画面にある `@g.kogakuin.jp` のアカウントを選びます。Google ドキュメント形式のものは docx / pptx / xlsx に書き出して保存し、同じ名前・大きさのファイルがすでにあれば保存し直しません。`KULMS_MAX_FILE_MB`（既定 300）より大きいファイルと、オーナーがダウンロードを禁止しているファイルは、開くためのショートカット（.url）を置きます。
+
 ### シャトルバス・学習支援センターの予約
 
 | ツール | 内容 |
@@ -161,20 +180,30 @@ claude mcp add -s user kuport -- <PATH>\.venv\Scripts\python.exe <PATH>\server.p
 
 ### Claude デスクトップアプリ
 
-設定ファイルの `mcpServers` に追加し、アプリを完全に終了（タスクトレイから「終了」）して起動し直します。
-設定ファイルは「設定 → 開発者 → 構成を編集」から開けます（Microsoft Store 版では `%LOCALAPPDATA%\Claude-Data\<パッケージ名>\claude_desktop_config.json` にあることがあります）。
+チャット（普通の会話）から使えます。使えるのは、このサーバーを置いた PC のアプリだけです。
 
-```json
-{
-  "mcpServers": {
-    "kuport": {
-      "command": "<PATH>\\.venv\\Scripts\\python.exe",
-      "args": ["<PATH>\\server.py"],
-      "env": { "KUPORT_PROFILE_DIR": "profile-desktop" }
-    }
-  }
-}
-```
+1. 設定ファイル `claude_desktop_config.json` を開きます。
+   - 「設定 → 開発者 → 構成を編集」から開けます。
+   - Microsoft Store 版は `%APPDATA%\Claude` ではなく、`%LOCALAPPDATA%\Claude-Data\claude_<英数字>\claude_desktop_config.json` を読みます。
+2. 設定ファイルのいちばん外側の `{ }` の中に、`mcpServers` を追加します。ほかの項目（`preferences` など）は消さないでください。
+
+   ```json
+   {
+     "mcpServers": {
+       "kuport": {
+         "command": "<PATH>\\.venv\\Scripts\\python.exe",
+         "args": ["<PATH>\\server.py"],
+         "env": { "KUPORT_PROFILE_DIR": "profile-desktop" }
+       }
+     }
+   }
+   ```
+
+   `env` の行は Claude Code などとブラウザのプロファイルを分けるための設定です。新しいプロファイルなので、初回は OTP が要ります（上の「複数のクライアントで同時に使う場合」）。省くと `.env` と同じプロファイルを使い、ほかのクライアントと同時に呼んだときは後から呼んだほうが優先されます。
+3. アプリを完全に終了して起動し直します。ウィンドウを閉じるだけでは終わらないので、タスクトレイのアイコンを右クリックして「終了」を選びます。
+4. チャットの入力欄の「＋」（またはツールのボタン）を開き、一覧に kuport が出ていれば使えます。「今日の授業教えて」などと聞きます。
+   - 初めてツールを使うときは、使ってよいか聞かれるので許可します。
+   - 予約・キャンセル・Webプリントの送信・レポートの提出は2段階です。先に内容が表示されるので、確かめてから「お願い」などと答えると実行されます。
 
 ### Antigravity
 
@@ -282,6 +311,8 @@ Web 版はクラウド上で動くため、PC の中のこのサーバーには�
 - `kuport/portal.py` … ブラウザ操作（ログイン・画面遷移・HTML 取得）
 - `kuport/parsers.py` … HTML → 構造化データ
 - `kuport/yoyaku.py` … シャトルバス・学習支援センター予約(yoyaku.sc.kogakuin.ac.jp)の操作と解析
+- `kuport/gdrive.py` … Google ドライブ・ドキュメントの共有リンクからファイルを取り出して保存
+- `kuport/lms.py` … Ku-LMS(study.ns.kogakuin.ac.jp)の課題一覧・お知らせ・講義の教材・資料のダウンロード・レポート提出
 - `kuport/mail.py` … 学内メール(Active! mail)の一覧・検索・本文(送信なし。読んだ後に未読へ戻す)
 - `kuport/power.py` … 電力使用状況のグラフ画像
 - `kuport/webprint.py` … Webプリント(print.ccs.kogakuin.ac.jp)のログイン・ファイル送信・ジョブ一覧・取り消し

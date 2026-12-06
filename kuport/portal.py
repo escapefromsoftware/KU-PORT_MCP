@@ -273,9 +273,19 @@ class Portal:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 60
         user_done = pass_done = False
+        reopened = 0
         while loop.time() < deadline:
             if await self._is_portal(page):
                 return
+            # 古いログイン状態が残っていると、認証サイトはタイムアウトのページ(timeout.cgi)を出して、その状態を消す。
+            # このページには入力欄がないので、ポータルを開き直してログイン画面に進む
+            if "timeout.cgi" in page.url and reopened < 2:
+                reopened += 1
+                try:
+                    await page.goto(self.url, wait_until="domcontentloaded")
+                except Exception:
+                    pass  # 画面遷移中の一時的なエラーは無視して次のループで再確認
+                continue
             # ワンタイムパスワード/多要素認証の画面(URL が otplogin.cgi になる)
             if "otplogin" in page.url:
                 raise LoginRequired("ワンタイムパスワード(多要素認証)が必要です。" + manual)
