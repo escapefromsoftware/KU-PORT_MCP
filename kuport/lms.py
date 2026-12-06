@@ -394,6 +394,8 @@ class Lms:
     def __init__(self, portal: Portal) -> None:
         self.portal = portal
         self._course_html: str | None = None  # _open_material で最後に開いた講義の画面
+        # 教材 ID → 講義名。課題一覧の画面はサーバーの応答に25秒ほどかかるので、一度分かった講義は講義の画面から開く
+        self._course_of: dict[str, str] = {}
 
     async def _logged_in_page(self) -> Page:
         """Ku-LMS にログインしたページを返す。SECIOSS が未ログインなら Ku-Port 経由で自動ログインしてやり直す。"""
@@ -433,12 +435,14 @@ class Lms:
         """SID を付けて path を開く。wait_for(CSS セレクタ)があれば、それが現れるまで待つ
         (課題一覧などは読み込み後に JavaScript で表を描くため)。"""
         await page.goto(f"{BASE}{path};SID={self._sid(page)}", wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
-        await self.portal._settle(page)
+        if not wait_for:
+            await self.portal._settle(page)
         if "/error/" in page.url or "lginLgir" in page.url:
             raise PortalError(f"Ku-LMS の画面を開けませんでした(現在: {page.url.split(';')[0]})。")
         if wait_for:
+            # 課題一覧の表は、読み込み後の通信(サーバーの応答に25秒ほどかかる)で描かれるので、表そのものを待つ
             try:
-                await page.wait_for_selector(wait_for, state="attached", timeout=20_000)
+                await page.wait_for_selector(wait_for, state="attached", timeout=60_000)
             except Exception:
                 pass  # 0件のときなど表が出ない画面もあるので、解析側で判断する
         return await self.portal._content(page)
@@ -454,8 +458,15 @@ class Lms:
     async def assignments(self) -> list[dict]:
         async def op():
             page = await self._logged_in_page()
-            return parse_assignments(await self._goto(page, "/lms/klmsKlil/", "table.lms-loga-table tr td"))
+            items = parse_assignments(await self._goto(page, "/lms/klmsKlil/", "table.lms-loga-table tr td"))
+            self._remember(items)
+            return items
         return await self.portal._run(op)
+
+    def _remember(self, items: list[dict]) -> None:
+        for a in items:
+            if a.get("material_id") and a.get("course"):
+                self._course_of[a["material_id"]] = a["course"]
 
     async def _notice_list_page(self, limit: int) -> tuple[Page, str]:
         page = await self._logged_in_page()
@@ -540,13 +551,27 @@ class Lms:
         if not re.fullmatch(r"[A-Z]{3}\d{10,}", material_id or ""):
             raise PortalError("material_id は list_lms_materials / list_lms_assignments の material_id(例: SRY0000002550556)を指定してください。")
         self._course_html = None
-        if course:
-            page, src, _ = await self._open_course(course)
-            self._course_html = src
-        else:
+        pattern = rf"kyozaiTitleLink\(\s*'{material_id}'\s*,\s*'(\d+)'"
+        m = None
+        known = course or self._course_of.get(material_id)
+        if known:
+            try:
+                page, src, info = await self._open_course(known)
+                self._course_html = src
+                m = re.search(pattern, src)
+                if m:
+                    self._course_of[material_id] = info["name"]
+            except LoginRequired:
+                raise
+            except PortalError:
+                if course:
+                    raise
+                # 覚えていた講義名で開けなかったら(同じ名前の講義が複数あるなど)、課題一覧から開く
+        if m is None and not course:
             page = await self._logged_in_page()
             src = await self._goto(page, "/lms/klmsKlil/", "table.lms-loga-table tr td")
-        m = re.search(rf"kyozaiTitleLink\(\s*'{material_id}'\s*,\s*'(\d+)'", src)
+            self._remember(parse_assignments(src))
+            m = re.search(pattern, src)
         if not m:
             where = "この講義の教材" if course else "課題一覧(未済のレポート・テストなど)"
             hint = "" if course else "資料や提出済みのレポートは course(講義名か講義 ID)も指定してください。"
@@ -697,7 +722,8 @@ class Lms:
                           message=" / ".join(dict.fromkeys(errors)) or None)
             # 提出後の状況を課題一覧(または講義)から開き直して確かめる
             try:
-                _, again, _ = await self._open_material(material_id, course)
+                _, again, _ = await self._open_material(material_id, course or self._course_of.get(material_id)
+                                                        or info["course"])
                 result["status_after"] = parse_report(again)["status"]
             except Exception as e:  # 提出済みで課題一覧から消えた場合など
                 result["status_after"] = None
