@@ -739,8 +739,17 @@ class Lms:
             after = await self.portal._content(page)
             soup = _soup(after)
             errors = [_text(e) for e in soup.select(".messageArea, .lms-error, .error, .errorMessage") if _text(e)]
-            result = dict(preview, submitted=True, page=page.url.split(";")[0],
-                          message=" / ".join(dict.fromkeys(errors)) or None)
+            result = dict(
+                preview,
+                submitted=None,
+                submission_result="sent_unverified",
+                page=page.url.split(";")[0],
+                message=" / ".join(dict.fromkeys(errors)) or None,
+                next_step=(
+                    "提出操作は行いましたが、受付の成否は未確認です。"
+                    "自動で再送せず、Ku-LMSで提出内容を確認してください。"
+                ),
+            )
             # 提出後の状況を課題一覧(または講義)から開き直して確かめる
             try:
                 _, again, _ = await self._open_material(material_id, course or self._course_of.get(material_id)
