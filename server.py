@@ -1124,6 +1124,7 @@ async def submit_lms_report(
     file_paths: list[str] | None = None,
     answer: str | None = None,
     comment: str | None = None,
+    keep_existing_files: bool = False,
     confirm_token: str | None = None,
 ) -> dict[str, Any]:
     """Ku-LMS のレポートを提出する(2段階)。
@@ -1135,6 +1136,8 @@ async def submit_lms_report(
     course: 講義 ID か講義名(課題一覧にない=提出済みのレポートを訂正するときは必須)。
     file_paths: 提出するファイルのフルパス(この PC 上。5個まで、1つ20MB・合計100MBまで)。ファイル形式のレポート用。
     answer: 回答欄に書く文章(回答欄のあるレポート用。前の回答は置き換わる)。comment: 教員へのコメント(任意)。
+    ファイルを付けて出し直すと、前に出したファイルは消えて新しいファイルに置き換わる(removed_files に消えるファイル)。
+    keep_existing_files=True なら前のファイルを残して足す(合わせて5個まで)。
     利用者が頼んだファイル・文章だけを送ること。提出後に status_after(提出後の状況)を返す。
     エラーになったときは送り直さずに、get_lms_material で状況を確かめること。
     """
@@ -1142,11 +1145,14 @@ async def submit_lms_report(
     if len({str(p).casefold() for p in paths}) != len(paths):
         raise ToolError("同じファイルが2回指定されています。")
     key = _confirm_key("lms_report", material_id=material_id.strip(), course=course,
-                       files=[(str(p), wp.file_fingerprint(p)) for p in paths], answer=answer, comment=comment)
+                       files=[(str(p), wp.file_fingerprint(p)) for p in paths], answer=answer, comment=comment,
+                       keep_existing_files=keep_existing_files)
     if confirm_token:
         _redeem_token(confirm_token, key)
-        return await lms.submit_report(material_id.strip(), course, paths, answer, comment, commit=True)
-    result = await lms.submit_report(material_id.strip(), course, paths, answer, comment, commit=False)
+        return await lms.submit_report(material_id.strip(), course, paths, answer, comment, commit=True,
+                                       keep_existing_files=keep_existing_files)
+    result = await lms.submit_report(material_id.strip(), course, paths, answer, comment, commit=False,
+                                     keep_existing_files=keep_existing_files)
     return _preview(result, key)
 
 

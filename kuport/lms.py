@@ -348,9 +348,13 @@ def parse_report(html: str) -> dict:
     modes = [name for name, box in (("text", text_box), ("file", file_box)) if _shown(box)]
     answer = form.find("textarea", attrs={"name": "answer"})
     note = form.find("textarea", attrs={"name": "note"})
-    existing = []
+    existing, existing_ids = [], []
     if file_box is not None:
-        existing = [_text(a) for a in file_box.find_all("a") if _text(a)]
+        for a in file_box.find_all("a"):
+            fid = re.search(r"formDownload\('([^']+)'\)", a.get("onclick") or "")
+            if _text(a):
+                existing.append(_text(a))
+                existing_ids.append(fid.group(1) if fid else None)
     return {
         "title": crumbs[-1] if crumbs else None,
         "course": crumbs[0] if crumbs else None,
@@ -365,6 +369,7 @@ def parse_report(html: str) -> dict:
         "current_answer": answer.get_text() if answer is not None and answer.get_text().strip() else None,
         "current_comment": note.get_text() if note is not None and note.get_text().strip() else None,
         "existing_files": existing,
+        "existing_file_ids": existing_ids,  # 画面の[クリア](delFile)に渡す ID
         "max_files": len(form.find_all("input", attrs={"type": "file", "name": re.compile(r"^makeFile\[")})),
         "can_submit": bool(form.find("button", onclick=re.compile(r"repoSubmit"))),
         "message": _text(soup.find(class_="messageArea")) or None,
@@ -662,8 +667,10 @@ class Lms:
         return await self.portal._run(op)
 
     async def submit_report(self, material_id: str, course: str | None, files: list[Path], answer: str | None,
-                            comment: str | None, commit: bool) -> dict:
-        """レポートを提出する。commit=False なら提出画面を読んで内容を確かめるだけ(何も送らない)。"""
+                            comment: str | None, commit: bool, keep_existing_files: bool = False) -> dict:
+        """レポートを提出する。commit=False なら提出画面を読んで内容を確かめるだけ(何も送らない)。
+        ファイルを付けて出し直すときは、前に出したファイルを画面の[クリア]と同じ方法で消してから送る
+        (Ku-LMS は前のファイルを残したまま新しいファイルを足すため)。keep_existing_files=True なら残す。"""
         async def op():
             page, html, kind = await self._open_material(material_id, course)
             if kind != "02":
@@ -679,8 +686,14 @@ class Lms:
             if not files and answer is None:
                 need = "file_paths(提出するファイル)" if modes == ["file"] else "answer(回答)"
                 raise PortalError(f"提出する内容がありません。{need}を指定してください。")
-            if len(files) > info["max_files"]:
-                raise PortalError(f"ファイルは {info['max_files']} 個までです。")
+            existing = list(zip(info["existing_files"], info["existing_file_ids"]))
+            replace = bool(files) and not keep_existing_files and bool(existing)
+            if replace and not all(fid for _, fid in existing):
+                raise PortalError("前に出したファイルの ID が画面から読めなかったので、置き換えられません(画面が変わった可能性があります)。")
+            kept = 0 if replace or not files else len(existing)
+            if len(files) + kept > info["max_files"]:
+                raise PortalError(f"ファイルは前に出したものと合わせて {info['max_files']} 個までです"
+                                  f"(前のファイル {kept} 個 + 新しいファイル {len(files)} 個)。")
             if sum(f.stat().st_size for f in files) > REPORT_TOTAL_MAX:
                 raise PortalError("ファイルの合計が 100MB を超えています。")
             deadline = datetime.fromisoformat(info["deadline"]) if info["deadline"] else None
@@ -691,8 +704,13 @@ class Lms:
                 "files": [{"name": f.name, "path": str(f), "bytes": f.stat().st_size} for f in files],
                 "answer": answer, "comment": comment,
                 "current_answer": info["current_answer"], "existing_files": info["existing_files"],
+                "removed_files": [name for name, _ in existing] if replace else [],
             }
             warnings = []
+            if replace:
+                warnings.append(f"前に出したファイル {len(existing)} 個を消して、新しいファイルに置き換えます。")
+            elif files and existing:
+                warnings.append(f"前に出したファイル {len(existing)} 個は残したまま、新しいファイルを足します。")
             if deadline and deadline < datetime.now():
                 warnings.append("提出期間の終わりを過ぎています(画面に[提出]ボタンはあります)。")
             if info["status"] not in (None, "未提出", "未参照", "一時保存"):
@@ -705,6 +723,9 @@ class Lms:
                 await page.fill("textarea[name='answer']", answer)
             if comment is not None:
                 await page.fill("textarea[name='note']", comment)
+            if replace:
+                for _, fid in existing:
+                    await page.evaluate("(id) => delFile(id)", fid)  # 画面の[クリア]と同じ(delFileId を足す)
             for i, f in enumerate(files):
                 await page.set_input_files(f"input[name='makeFile[{i}]']", str(f))
             # [提出]ボタン(repoSubmit)は確認ダイアログのあとフォームを送るだけなので、同じフォームを直接送る
