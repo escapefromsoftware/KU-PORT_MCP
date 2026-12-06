@@ -98,27 +98,44 @@ def parse_opac_search(html: str) -> dict:
         # 表が入れ子なので、外側の行(中に行を含むもの)は数えない
         if box is None or title is None or row.find("tr") is not None:
             continue
-        icon = row.select_one("img.opac_icon_bookind")
-        kind = None
-        if icon is not None:
-            name = re.search(r"icon_([a-z_]+)\.png", icon.get("src", ""))
-            kind = ICON_TYPES.get(name.group(1), name.group(1)) if name else None
         biblio = _text(row.select_one(".opac_book_bibliograph"))
-        if "electronic bk" in biblio and kind == "図書":
-            kind = "電子ブック"
         items.append({
             "no": int(n) if (n := _text(row.select_one(".opac_list_no_area"))).isdigit() else n,
             "bibid": box.get("value"),
             "title": _text(title),
             "bibliography": biblio,
-            "type": kind,
+            "type": _kind(row, biblio),
         })
+    if not items and soup.select_one("table.opac_syosi_list") is not None:
+        # 1件だけ見つかったときは、一覧ではなくその資料の書誌詳細のページが返ってくる
+        bibid = re.search(r"<([A-Z]{2}\d+)>", page_text)
+        biblio = re.sub(r"\s*<[A-Z]{2}\d+>\s*", " ", _text(soup.select_one(".opac_book_bibliograph"))).strip()
+        items.append({
+            "no": 1,
+            "bibid": bibid.group(1) if bibid else None,
+            "title": _text(soup.select_one("h3.opac_book_title")),
+            "bibliography": biblio,
+            "type": _kind(soup, biblio),
+        })
+        return {"total": 1, "range": [1, 1], "items": items}
     no_hit = "該当する資料はありません" in page_text or "該当データがありません" in page_text
     return {
         "total": _int(m.group(3)) if m else (0 if no_hit or not items else len(items)),
         "range": [_int(m.group(1)), _int(m.group(2))] if m else None,
         "items": items,
     }
+
+
+def _kind(node: Tag | BeautifulSoup, biblio: str) -> str | None:
+    """資料の種類(図書・雑誌・電子ブックなど)。アイコンの画像名から決める。"""
+    icon = node.select_one("img.opac_icon_bookind")
+    kind = None
+    if icon is not None:
+        name = re.search(r"icon_([a-z_]+)\.png", icon.get("src", ""))
+        kind = ICON_TYPES.get(name.group(1), name.group(1)) if name else None
+    if "electronic bk" in biblio and kind == "図書":
+        kind = "電子ブック"
+    return kind
 
 
 def _int(text: str) -> int:
