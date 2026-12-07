@@ -36,6 +36,18 @@ def course(cid, term, day="月", period="2限"):
     return {"course_id": cid, "name": f"講義{cid}", "term": term, "day": day, "period": period, "teacher": "先生"}
 
 
+def page_with(mid, until, status="未提出"):
+    return (
+        '<table class="lms-corscoll-table">'
+        '<tr class="accordionHeader"><td>第1回</td><td>-</td><td>-</td><td>-</td></tr>'
+        '<tr class="kyozaiHidden"><td><table><tr>'
+        f'<td class="kyozaititleCell" id="{mid}"><i title="レポート"></i>'
+        f'<a onclick="kyozaiTitleLink(\'{mid}\', \'02\')">課題</a></td>'
+        f'<td>{until}</td><td>{status}</td>'
+        '</tr></table></td></tr></table>'
+    )
+
+
 class QuarterDatesTest(unittest.TestCase):
     def test_parses_starts_and_results(self):
         self.assertEqual(handbook.parse_quarter_dates(CALENDAR_2026, 2026), DATES_2026)
@@ -195,18 +207,7 @@ class CrawlTest(unittest.TestCase):
         self.lms._request.assert_not_awaited()
         self.assertEqual(self.lms.assignments_info, {"source": "assignment_list", "fallback_reason": None})
 
-    def test_open_courses_tracks_upcoming_only_and_remembers_course_id(self):
-        def page_with(mid, until, status="未提出"):
-            return (
-                '<table class="lms-corscoll-table">'
-                '<tr class="accordionHeader"><td>第1回</td><td>-</td><td>-</td><td>-</td></tr>'
-                '<tr class="kyozaiHidden"><td><table><tr>'
-                f'<td class="kyozaititleCell" id="{mid}"><i title="レポート"></i>'
-                f'<a onclick="kyozaiTitleLink(\'{mid}\', \'02\')">課題</a></td>'
-                f'<td>{until}</td><td>{status}</td>'
-                '</tr></table></td></tr></table>'
-            )
-
+    def test_open_courses_tracks_unfinished_and_remembers_course_id(self):
         # 3Q 講義 C に期限先の未提出課題 → 翌日の部分巡回でも C を開く
         self.pages["C"] = page_with("REP0000000000001", "2026/12/10 23:59")
         items = self.run_at(datetime(2026, 12, 7, 9))
@@ -214,14 +215,103 @@ class CrawlTest(unittest.TestCase):
         self.assertEqual(self.lms._course_of["REP0000000000001"], "C")
 
         self.lms._request.reset_mock()
-        # 期限切れの未提出だけになった場合は、次回から open_courses に残さない
+        # 期限切れでも公開中・未提出なら、次回以降も取得する。
         self.pages["C"] = page_with("REP0000000000001", "2026/11/01 23:59")
         self.run_at(datetime(2026, 12, 8, 9))
         self.assertEqual(self.opened(), ["A", "C"])
 
         self.lms._request.reset_mock()
+        items = self.run_at(datetime(2026, 12, 9, 9))
+        self.assertEqual(self.opened(), ["A", "C"])
+        self.assertEqual([i["material_id"] for i in items], ["REP0000000000001"])
+
+    def test_completed_or_closed_course_leaves_rotation(self):
+        for until, status in [("2026/11/01 23:59", "提出済"), ("公開終了", "未提出")]:
+            with self.subTest(until=until, status=status):
+                lms._save_state({"year": 2026, "full_scan_at": "2026-12-07T09:00", "open_courses": ["C"]})
+                self.pages["C"] = page_with("REP0000000000001", until, status)
+                self.lms._request.reset_mock()
+                self.assertEqual(self.run_at(datetime(2026, 12, 8, 9)), [])
+                self.assertEqual(self.opened(), ["A", "C"])
+                self.lms._request.reset_mock()
+                self.run_at(datetime(2026, 12, 9, 9))
+                self.assertEqual(self.opened(), ["A"])
+
+    def assignment_list_items(self, name="講義C"):
+        return [{"material_id": "REP0000000000001", "kind": "レポート", "course": name,
+                 "status": "未提出", "deadline": "2026-12-10T23:59"}]
+
+    def test_full_check_retains_previous_quarter_after_restart(self):
+        lms._save_state({"year": 2026, "full_scan_at": "2026-12-07T09:00", "open_courses": ["A"]})
+        self.lms._assignment_list.return_value = self.assignment_list_items()
+        self.run_at(datetime(2026, 12, 8, 9), full_check=True)
+        state = lms._load_state()
+        self.assertEqual(state["open_courses"], ["A", "C"])
+        self.assertEqual(state["full_scan_at"], "2026-12-07T09:00")
+        self.pages["C"] = page_with("REP0000000000001", "2026/12/10 23:59")
+        # インスタンスを作り直しても、保存済みの講義 ID から課題を再取得できる。
+        previous = self.lms
+        self.lms = Lms(FakePortal())
+        self.lms._fetch_courses = previous._fetch_courses
+        self.lms._request = previous._request
+        items = self.run_at(datetime(2026, 12, 9, 9))
+        self.assertEqual(self.opened(), ["A", "C"])
+        self.assertEqual([i["material_id"] for i in items], ["REP0000000000001"])
+        self.assertFalse(self.lms.assignments_info["full_scan"])
+
+    def test_fallback_also_retains_discovered_course(self):
+        lms._save_state({"year": 2026, "full_scan_at": "2026-12-07T09:00", "open_courses": []})
+        self.lms._fetch_courses.side_effect = [PortalError("講義一覧の一時エラー"),
+                                              [course("A", "4Q"), course("C", "3Q")]]
+        self.lms._assignment_list.return_value = self.assignment_list_items()
+        self.run_at(datetime(2026, 12, 8, 9))
+        self.assertEqual(lms._load_state()["open_courses"], ["C"])
+        self.lms._fetch_courses.side_effect = None
+        self.pages["C"] = page_with("REP0000000000001", "2026/12/10 23:59")
+        items = self.run_at(datetime(2026, 12, 9, 9))
+        self.assertEqual(self.opened(), ["A", "C"])
+        self.assertEqual([i["material_id"] for i in items], ["REP0000000000001"])
+
+    def test_full_check_keeps_all_exact_name_matches(self):
+        lms._save_state({"year": 2026, "full_scan_at": "2026-12-07T09:00", "open_courses": []})
+        other = {**course("D", "3Q"), "name": "講義C"}
+        self.lms._fetch_courses.return_value.append(other)
+        self.lms._assignment_list.return_value = self.assignment_list_items()
+        self.run_at(datetime(2026, 12, 8, 9), full_check=True)
+        self.assertEqual(lms._load_state()["open_courses"], ["C", "D"])
+
+    def test_unresolved_course_forces_next_full_scan(self):
+        lms._save_state({"year": 2026, "full_scan_at": "2026-12-07T09:00", "open_courses": ["C"]})
+        self.lms._assignment_list.return_value = self.assignment_list_items("不明な講義")
+        self.run_at(datetime(2026, 12, 8, 9), full_check=True)
+        self.assertIsNone(lms._load_state()["full_scan_at"])
+        self.assertEqual(lms._load_state()["open_courses"], ["C"])
         self.run_at(datetime(2026, 12, 9, 9))
-        self.assertEqual(self.opened(), ["A"])
+        self.assertEqual(self.opened(), ["A", "C"])
+        self.assertTrue(self.lms.assignments_info["full_scan"])
+
+    def test_course_resolution_failure_preserves_items_and_requests_full_scan(self):
+        lms._save_state({"year": 2026, "full_scan_at": "2026-12-07T09:00", "open_courses": ["C"]})
+        expected = self.assignment_list_items()
+        self.lms._assignment_list.return_value = expected
+        self.lms._fetch_courses.side_effect = PortalError("一時エラー")
+        self.assertEqual(self.run_at(datetime(2026, 12, 8, 9), full_check=True), expected)
+        self.assertIsNone(lms._load_state()["full_scan_at"])
+        self.assertEqual(lms._load_state()["open_courses"], ["C"])
+
+    def test_failed_full_check_leaves_state_unchanged(self):
+        lms._save_state({"year": 2026, "full_scan_at": "2026-12-07T09:00", "open_courses": ["C"]})
+        saved = lms.STATE_PATH.read_bytes()
+        self.lms._assignment_list.side_effect = PortalError("取得失敗")
+        with self.assertRaises(PortalError):
+            self.run_at(datetime(2026, 12, 8, 9), full_check=True)
+        self.assertEqual(lms.STATE_PATH.read_bytes(), saved)
+
+    def test_full_check_does_not_reuse_previous_academic_year_state(self):
+        lms._save_state({"year": 2025, "full_scan_at": "2026-03-01T09:00", "open_courses": ["OLD"]})
+        self.lms._assignment_list.return_value = self.assignment_list_items()
+        self.run_at(datetime(2026, 12, 8, 9), full_check=True)
+        self.assertEqual(lms._load_state(), {"year": 2026, "full_scan_at": None, "open_courses": ["C"]})
 
     def test_corrupt_state_and_save_error_do_not_fallback(self):
         lms.STATE_PATH.write_text('{"year": 2026, "full_scan_at": "broken", "open_courses": null}', encoding="utf-8")

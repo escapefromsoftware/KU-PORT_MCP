@@ -674,6 +674,7 @@ class Lms:
             else:
                 reason = None
             items = await self._assignment_list()
+            await self._update_assignment_state(items)
             self.assignments_info = {"source": "assignment_list", "fallback_reason": reason}
             return items
         return await self.portal._run(op)
@@ -692,6 +693,40 @@ class Lms:
         items = parse_assignments(outer_html + "\n" + table_html)
         self._remember(items)
         return items
+
+    async def _update_assignment_state(self, items: list[dict]) -> None:
+        """全件確認・フォールバックで見つけた未完了課題の講義も、次回の巡回対象に残す。"""
+        year = academic_year(now_jst().date())
+        state = _load_state()
+        if state.get("year") != year:
+            state = {}
+        raw_keep = state.get("open_courses")
+        keep = {c for c in raw_keep if isinstance(c, str)} if isinstance(raw_keep, list) else set()
+        pending = [a for a in items if a.get("kind") in TASK_KINDS
+                   and a.get("status") not in DONE_STATUSES and a.get("deadline_text") != "公開終了"]
+        unresolved = False
+        if pending:
+            try:
+                courses = await self._fetch_courses()
+            except Exception:
+                # 課題一覧は取得できているので返す。次回は全講義を巡回して講義 ID を確かめ直す。
+                courses = []
+                unresolved = True
+            for item in pending:
+                name = _clean(item.get("course"))
+                # 課題一覧の course は講義名。名前を ID として保存しない。
+                # 同名講義は候補をすべて残し、取りこぼしを防ぐ。
+                matches = {c["course_id"] for c in courses
+                           if c.get("course_id") and name and _clean(c.get("name")) == name}
+                keep.update(matches)
+                if not matches:
+                    unresolved = True
+        _save_state({
+            "year": year,
+            # 課題一覧の取得では、週次の全講義巡回の日時を進めない。
+            "full_scan_at": None if unresolved else state.get("full_scan_at"),
+            "open_courses": sorted(keep),
+        })
 
     async def _crawl_assignments(self) -> list[dict]:
         """講義の画面を1つずつ開いて、済んでいない課題を集める。"""
@@ -733,8 +768,8 @@ class Lms:
                     if mat.get("material_id"):
                         self._course_of[mat["material_id"]] = info["course_id"]
             found = course_assignments(page, info)
-            # 期限が過ぎた古い未提出だけの講義を毎回開き続けないよう、期限が先か期限なしの課題がある講義だけ覚える
-            if any(a["deadline"] is None or datetime.fromisoformat(a["deadline"]) >= now for a in found):
+            # 公開中の未完了課題がある間は、期限が過ぎても次回の巡回対象に残す。
+            if found:
                 open_courses.append(info["course_id"])
             items.extend(found)
         _save_state({
