@@ -167,3 +167,115 @@ def search_pages(pages: list[str], keyword: str, limit: int = 8, width: int = 16
                      "excerpt": flat[max(0, i - width): i + len(terms[0]) + width]})
     hits.sort(key=lambda h: (-h["matches"], h["page"]))
     return hits[:limit]
+
+
+# ------------------------------------------------------------------ 授業日程表(クォーターの日付)
+
+# 「授業開始」「科目成績発表」の行の日付が何月かは、表の作りから決まっている(年度ごとの PDF でも同じ並び)。
+# (クォーター, 表の文言, 月, 翌年か)。成績発表は 2025 年度以前の表にはない。
+_QUARTER_STARTS = [
+    (1, r"1Q[・･\s]*前期\s*授業開始", 4, False),
+    (2, r"2Q\s*授業開始", 6, False),
+    (3, r"3Q[・･\s]*後期\s*授業開始", 9, False),
+    (4, r"4Q\s*授業開始", 11, False),
+]
+_QUARTER_RESULTS = [
+    (1, r"1Q\s*科目成績発表", 6, False),
+    (2, r"2Q[・･\s]*前期\s*科目成績発表", 9, False),
+    (3, r"3Q\s*科目成績発表", 11, False),
+    (4, r"4Q[・･\s]*後期\s*科目成績発表", 3, True),
+]
+# (CACHE_DIR, year) → (取得時刻, dates or None)。未公開・解析失敗(None)時に毎回大学サイトへ取りに行かないためのメモリキャッシュ
+_QUARTER_CACHE: dict[tuple[Path, int], tuple[float, dict[int, dict[str, str]] | None]] = {}
+_QUARTER_MISS_TTL_S = 3600.0
+
+
+def _marked_day(flat: str, pattern: str, year: int, month: int):
+    """「<日> <文言>」の日付。見つからない・1つに決まらない・ありえない日付なら None。"""
+    from datetime import date
+
+    found = {int(d) for d in re.findall(rf"(?<!\d)(\d{{1,2}})\s+{pattern}", flat)}
+    if len(found) != 1:
+        return None
+    try:
+        return date(year, month, found.pop())
+    except ValueError:
+        return None
+
+
+def parse_quarter_dates(text: str, year: int) -> dict[int, dict[str, str]] | None:
+    """授業日程表の文字から、各クォーターの授業開始日(start)と終わり(end) → {1: {"start": "2026-04-07", "end": "2026-06-04"}, …}。
+    end は成績発表日。表に成績発表がなければ次のクォーターの授業開始日の前日(4Q は年度末の 3/31)。
+    授業開始日が1つでも読めないか、日付の順番がおかしければ None(表の作りが変わったとみなす)。"""
+    from datetime import date, timedelta
+
+    flat = unicodedata.normalize("NFKC", text or "")
+    starts = {q: _marked_day(flat, pat, year + nxt, month) for q, pat, month, nxt in _QUARTER_STARTS}
+    if None in starts.values():
+        return None
+    out: dict[int, dict[str, str]] = {}
+    for q, pat, month, nxt in _QUARTER_RESULTS:
+        end = _marked_day(flat, pat, year + nxt, month)
+        if end is None:
+            end = starts[q + 1] - timedelta(days=1) if q < 4 else date(year + 1, 3, 31)
+        out[q] = {"start": starts[q].isoformat(), "end": end.isoformat()}
+    order = [out[q][k] for q in (1, 2, 3, 4) for k in ("start", "end")]
+    return out if order == sorted(order) and len(set(order)) == len(order) else None
+
+
+def _valid_quarter_dates(raw: object) -> dict[int, dict[str, str]] | None:
+    """キャッシュから読んだ日程データの形と日付を検証し、{1..4: {"start": ..., "end": ...}} に整える。"""
+    from datetime import date
+
+    if not isinstance(raw, dict):
+        return None
+    out: dict[int, dict[str, str]] = {}
+    try:
+        for q in (1, 2, 3, 4):
+            entry = raw.get(q) if q in raw else raw.get(str(q))
+            if not isinstance(entry, dict):
+                return None
+            start, end = entry["start"], entry["end"]
+            if not isinstance(start, str) or not isinstance(end, str):
+                return None
+            date.fromisoformat(start)
+            date.fromisoformat(end)
+            out[q] = {"start": start, "end": end}
+    except (KeyError, TypeError, ValueError):
+        return None
+    return out
+
+
+async def quarter_dates(year: int) -> dict[int, dict[str, str]] | None:
+    """year 年度の授業日程表(大学の公開サイトの PDF)から各クォーターの日付を読む。読めた結果は保存して使い回す。
+    日程表がまだない・読めないときは None。"""
+    import time
+
+    key = (CACHE_DIR, year)
+    now = time.monotonic()
+    mem = _QUARTER_CACHE.get(key)
+    if mem is not None and (mem[1] is not None or now - mem[0] < _QUARTER_MISS_TTL_S):
+        return mem[1]
+    cache = CACHE_DIR / f"quarters_{year}.json"
+    if cache.exists():
+        try:
+            loaded = _valid_quarter_dates(json.loads(cache.read_text(encoding="utf-8")))
+            if loaded is not None:
+                _QUARTER_CACHE[key] = (now, loaded)
+                return loaded
+            cache.unlink(missing_ok=True)
+        except (OSError, ValueError, TypeError, AttributeError):
+            cache.unlink(missing_ok=True)
+    try:
+        listing = await list_handbooks(year)
+        item = pick(listing["items"], f"{year}年度授業日程表")
+        pages = await pages_of(item)
+    except PortalError:
+        _QUARTER_CACHE[key] = (now, None)
+        return None
+    dates = parse_quarter_dates("\n".join(pages), year)
+    if dates is not None:
+        CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        _write_atomic(cache, json.dumps(dates, ensure_ascii=False).encode("utf-8"))
+    _QUARTER_CACHE[key] = (now, dates)
+    return dates

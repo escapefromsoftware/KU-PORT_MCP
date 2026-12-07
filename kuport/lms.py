@@ -4,8 +4,14 @@
   Portal.open_sso で開いたあと、Ku-LMS 自身のログイン画面([ログイン] ボタン)を押して SAML に進む。
 - 画面の URL には ";SID=..." のセッション ID が付き、各画面はこの SID を付けて開く。
 - 画面の操作(Lms)と HTML の解析(parse_*)をこのファイルにまとめている。
-- 課題一覧は Ku-LMS の「課題一覧」画面(既定の条件: レポート/テスト/アンケート、実施済を除く)をそのまま読む。
-  画面の読み方は KLPF(https://github.com/SAYUTIM/KLPF、MIT License)の課題リストアップ機能を参考にした。
+- 課題一覧は、講義ごとの画面(授業別表示)を1つずつ開いて、済んでいないレポート/テスト/アンケートを集める。
+  Ku-LMS の「課題一覧」画面はサーバーの応答に25秒ほどかかるが、講義の画面は1つ0.2〜0.5秒で開ける。
+  集め方(種類・済んだ状態・公開終了を除く)は KU-LMS.fast(https://github.com/escapefromsoftware/KU-LMS.fast、
+  MIT License)にならった。ただし同時に複数ログインはせず、1つのセッションで順番に開く。
+  開く講義は、授業日程表(handbook.quarter_dates)から今のクォーターを決めて絞る。前回の取得で済んでいない課題が
+  あった講義と、クォーターで分けられない講義(その他など)はいつも開き、7日に1度はすべての講義を開く。
+  講義の画面が読めなかったときは「課題一覧」画面を読む(画面の読み方は KLPF(https://github.com/SAYUTIM/KLPF、
+  MIT License)の課題リストアップ機能を参考にした)。
 - 講義の画面(授業別表示)から、授業ごとの説明文(URL を含む)と教材(資料・レポートなど)を読む。
   資料の中身は「外部資料」(URL)か、Ku-LMS に置かれたファイルで、ファイルは KLPF の教材一括オープン機能と同じ
   /lms/srcsSrcl/downloadFile などにフォームを送って取り出す。
@@ -16,9 +22,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import mimetypes
 import re
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 import os
 from urllib.parse import parse_qs, urlsplit
@@ -26,9 +33,11 @@ from urllib.parse import parse_qs, urlsplit
 from bs4 import BeautifulSoup, Tag
 from playwright.async_api import Page
 
+from . import handbook
 from .gdrive import Drive, download_name, is_drive_url, safe_name, save_bytes
 from .portal import NAV_TIMEOUT_MS, ROOT, LoginRequired, Portal, PortalError, manual_login_instructions
 from .webprint import fingerprint_bytes
+from .yoyaku import now_jst
 
 HOST = "study.ns.kogakuin.ac.jp"
 BASE = f"https://{HOST}"
@@ -38,11 +47,21 @@ SID_RE = re.compile(r";SID=(\w+)")
 LEARNING_SUPPORT = "学習支援センター"
 NOTICE_LIMITS = (10, 20, 50, 100, 300, 1000)
 # 教材種別のコード(kyozaiTitleLink の2番目の引数)
-MATERIAL_TYPES = {"01": "資料", "02": "レポート", "03": "テスト"}
+MATERIAL_TYPES = {"01": "資料", "02": "レポート", "03": "テスト", "04": "アンケート"}
 OPENABLE_TYPES = ("01", "02")  # テスト・アンケートは開くと実施が始まることがあるので開かない
 URL_RE = re.compile(r"https?://[^\s<>\"'（）()「」『』、，。]+")
 REPORT_FILE_MAX = 20 * 1024 * 1024  # 提出ファイル1つあたり(画面の表示「20MBまで」)
 REPORT_TOTAL_MAX = 100 * 1024 * 1024  # 合計(画面の表示「合計で100MBまで」)
+# 課題一覧に出す教材の種類と、済んだとみなす状態(Ku-LMS の「課題一覧」画面の既定の条件と同じ)
+TASK_KINDS = ("レポート", "テスト", "アンケート")
+DONE_STATUSES = ("提出済", "実施済", "回答済", "評価済")
+KIND_CODES = {"レポート": "02", "テスト": "03", "アンケート": "04"}
+WEEKDAYS = "月火水木金土日"
+# 講義の開講期 → クォーター。ここにない開講期(その他・集中など)の講義はいつも開く
+TERM_QUARTERS = {"1Q": {1}, "2Q": {2}, "3Q": {3}, "4Q": {4}, "前期": {1, 2}, "後期": {3, 4}, "通年": {1, 2, 3, 4}}
+QUARTER_LEAD = timedelta(days=14)  # 授業開始の2週間前から、そのクォーターの講義も開く
+FULL_SCAN_EVERY = timedelta(days=7)  # これより前にすべての講義を開いたきりなら、もう一度すべて開く
+STATE_PATH = ROOT / "downloads" / "lms_assignments_state.json"
 
 
 def save_root() -> Path:
@@ -66,14 +85,115 @@ def _text(node: Tag | None) -> str:
     return _clean(node.get_text(" ")) if node else ""
 
 
+def academic_year(day: date) -> int:
+    """年度(4月始まり)。"""
+    return day.year if day.month >= 4 else day.year - 1
+
+
+def active_quarters(dates: dict[int, dict[str, str]], day: date) -> set[int]:
+    """day に開いておくクォーター: 授業開始の2週間前から、終わり(成績発表日)まで。"""
+    return {q for q, d in dates.items()
+            if date.fromisoformat(d["start"]) - QUARTER_LEAD <= day <= date.fromisoformat(d["end"])}
+
+
+def _unique_courses(courses: list[dict]) -> list[dict]:
+    """course_id がある講義を先頭1件にまとめる(週2回以上の講義はホームに同じ course_id のカードが複数並ぶため)。"""
+    usable: list[dict] = []
+    seen: set[str] = set()
+    for c in courses:
+        cid = c.get("course_id")
+        if cid and cid not in seen:
+            seen.add(cid)
+            usable.append(c)
+    return usable
+
+
+def pick_courses(courses: list[dict], active: set[int] | None, keep: set[str]) -> tuple[list[dict], list[dict]]:
+    """課題を集めるために開く講義と、開かない講義に分ける。active が None ならすべて開く。
+    週2回以上の講義はホーム画面に同じ course_id のカードが複数並ぶため、先頭1件にまとめる。
+    keep(前回済んでいない課題があった講義 ID)と、開講期でクォーターが決まらない講義はいつも開く。"""
+    usable = _unique_courses(courses)
+    if active is None:
+        return usable, []
+    opened, skipped = [], []
+    for c in usable:
+        quarters = TERM_QUARTERS.get(_clean(c.get("term")))
+        if quarters is None or quarters & active or c["course_id"] in keep:
+            opened.append(c)
+        else:
+            skipped.append(c)
+    return opened, skipped
+
+
+def course_assignments(page: dict, info: dict) -> list[dict]:
+    """講義の画面(parse_course_page)から、済んでいないレポート・テスト・アンケート(公開終了を除く)を
+    課題一覧(parse_assignments)と同じ形で取り出す。"""
+    items = []
+    day = info.get("day")
+    period = info.get("period")
+    slot = f"{day}{period.replace('限', '')}" if day and day != "その他" and period else ""
+    for lesson in page.get("lessons", []):
+        for m in lesson.get("materials", []):
+            if m.get("kind") not in TASK_KINDS or m.get("status") in DONE_STATUSES or m.get("until") == "公開終了":
+                continue
+            until = m.get("until")
+            deadline = parse_lms_datetime(until or "")
+            if until and (d := re.match(r"(\d{4})/(\d{1,2})/(\d{1,2})\s+(?=\d)", until)):
+                # 課題一覧の画面と同じ「2026/12/08 (火) 24:00」の形にそろえる
+                try:
+                    weekday = WEEKDAYS[date(*map(int, d.groups())).weekday()]
+                    until = f"{until[:d.end()].rstrip()} ({weekday}) {until[d.end():]}"
+                except ValueError:
+                    pass
+            items.append({
+                "deadline": deadline.isoformat(timespec="minutes") if deadline else None,
+                "deadline_text": until,
+                "kind": m["kind"],
+                "title": m.get("title"),
+                "status": m.get("status"),
+                "course": info["name"],
+                "term": info.get("term"),
+                # 課題一覧の画面と同じ「月1」の形(曜日のない「その他」の講義は空)
+                "slot": slot,
+                "teacher": info.get("teacher"),
+                "material_id": m.get("material_id"),
+                "material_type": KIND_CODES.get(m["kind"]),
+            })
+    return items
+
+
+def _load_state() -> dict:
+    try:
+        data = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_state(state: dict) -> None:
+    tmp = STATE_PATH.with_name(f"{STATE_PATH.name}.{os.getpid()}.tmp")
+    try:
+        STATE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(state, ensure_ascii=False, indent=1), encoding="utf-8")
+        tmp.replace(STATE_PATH)
+    except OSError:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass  # 状態の保存に失敗しても、取得済みの課題一覧自体はそのまま返す
+
+
 def parse_lms_datetime(text: str) -> datetime | None:
     """「2026/12/06 (日) 23:59」→ datetime。「24:00」は翌日 0:00 として扱う。読めなければ None。"""
     m = re.search(r"(\d{4})/(\d{1,2})/(\d{1,2})\D+?(\d{1,2}):(\d{2})", text or "")
     if not m:
         return None
     y, mo, d, h, mi = map(int, m.groups())
-    extra = timedelta(days=h // 24)
-    return datetime(y, mo, d, h % 24, mi) + extra
+    try:
+        extra = timedelta(days=h // 24)
+        return datetime(y, mo, d, h % 24, mi) + extra
+    except ValueError:
+        return None
 
 
 def parse_assignments(html: str) -> list[dict]:
@@ -401,12 +521,13 @@ class Lms:
     def __init__(self, portal: Portal) -> None:
         self.portal = portal
         self._course_html: str | None = None  # _open_material で最後に開いた講義の画面
-        # 教材 ID → 講義名。課題一覧の画面はサーバーの応答に25秒ほどかかるので、一度分かった講義は講義の画面から開く
+        # 教材 ID → 講義 ID(「課題一覧」画面から分かったものは講義名。どちらも find_course で引ける)。課題一覧の画面はサーバーの応答に25秒ほどかかるので、一度分かった講義は講義の画面から開く
         self._course_of: dict[str, str] = {}
         # (SID, ブラウザ起動時刻)。ブラウザを開き直すまで Ku-LMS のセッションを使い回す
         self._sid_cache: tuple[str, float] | None = None
         # (講義一覧, ブラウザ起動時刻)。講義 ID の解決に使い回す(courses() 自体は毎回最新を取る)
         self._courses_cache: tuple[list[dict], float] | None = None
+        self.assignments_info: dict = {}  # 最後の assignments() をどう集めたか
 
     def _cached_sid(self) -> str | None:
         if self._sid_cache and self._sid_cache[1] == self.portal._started_at:
@@ -539,21 +660,131 @@ class Lms:
                 pass
         return await self.portal._content(page)
 
-    async def assignments(self) -> list[dict]:
+    async def assignments(self, full_check: bool = False) -> list[dict]:
+        """済んでいない課題。講義の画面を順に開いて集める(full_check=True なら「課題一覧」画面を読む)。
+        どう集めたかは self.assignments_info に残す。"""
         async def op():
-            # まず画面の初期 HTML を取ってサーバー側の検索条件を初期化してから、表の中身を直接 POST で取る
-            outer_html, table_html = await self._request_pair(
-                ("GET", "/lms/klmsKlil/", None),
-                ("POST", "/lms/klmsKlal/index", {
-                    "sortKey": "1", "page": "1", "limit": "1000",
-                    "findJokenChangeFlg": "false", "kyosycdList": "", "zumiNozoku": "",
-                }),
-                timeout=60_000,
-            )
-            items = parse_assignments(outer_html + "\n" + table_html)
-            self._remember(items)
+            if not full_check:
+                try:
+                    return await self._crawl_assignments()
+                except LoginRequired:
+                    raise
+                except Exception as e:  # 講義の画面が読めなければ、遅いが確実な「課題一覧」画面に切り替える
+                    reason = f"{type(e).__name__}: {e}"
+            else:
+                reason = None
+            items = await self._assignment_list()
+            await self._update_assignment_state(items)
+            self.assignments_info = {"source": "assignment_list", "fallback_reason": reason}
             return items
         return await self.portal._run(op)
+
+    async def _assignment_list(self) -> list[dict]:
+        """Ku-LMS の「課題一覧」画面(サーバーの応答に25秒ほどかかる)。"""
+        # まず画面の初期 HTML を取ってサーバー側の検索条件を初期化してから、表の中身を直接 POST で取る
+        outer_html, table_html = await self._request_pair(
+            ("GET", "/lms/klmsKlil/", None),
+            ("POST", "/lms/klmsKlal/index", {
+                "sortKey": "1", "page": "1", "limit": "1000",
+                "findJokenChangeFlg": "false", "kyosycdList": "", "zumiNozoku": "",
+            }),
+            timeout=60_000,
+        )
+        items = parse_assignments(outer_html + "\n" + table_html)
+        self._remember(items)
+        return items
+
+    async def _update_assignment_state(self, items: list[dict]) -> None:
+        """全件確認・フォールバックで見つけた未完了課題の講義も、次回の巡回対象に残す。"""
+        year = academic_year(now_jst().date())
+        state = _load_state()
+        if state.get("year") != year:
+            state = {}
+        raw_keep = state.get("open_courses")
+        keep = {c for c in raw_keep if isinstance(c, str)} if isinstance(raw_keep, list) else set()
+        pending = [a for a in items if a.get("kind") in TASK_KINDS
+                   and a.get("status") not in DONE_STATUSES and a.get("deadline_text") != "公開終了"]
+        unresolved = False
+        if pending:
+            try:
+                courses = await self._fetch_courses()
+            except Exception:
+                # 課題一覧は取得できているので返す。次回は全講義を巡回して講義 ID を確かめ直す。
+                courses = []
+                unresolved = True
+            for item in pending:
+                name = _clean(item.get("course"))
+                # 課題一覧の course は講義名。名前を ID として保存しない。
+                # 同名講義は候補をすべて残し、取りこぼしを防ぐ。
+                matches = {c["course_id"] for c in courses
+                           if c.get("course_id") and name and _clean(c.get("name")) == name}
+                keep.update(matches)
+                if not matches:
+                    unresolved = True
+        _save_state({
+            "year": year,
+            # 課題一覧の取得では、週次の全講義巡回の日時を進めない。
+            "full_scan_at": None if unresolved else state.get("full_scan_at"),
+            "open_courses": sorted(keep),
+        })
+
+    async def _crawl_assignments(self) -> list[dict]:
+        """講義の画面を1つずつ開いて、済んでいない課題を集める。"""
+        now = now_jst()
+        year = academic_year(now.date())
+        state = _load_state()
+        if state.get("year") != year:
+            state = {}
+        try:
+            dates = await handbook.quarter_dates(year)
+        except Exception:
+            dates = None
+        active = active_quarters(dates, now.date()) if dates else None
+        last_full_raw = state.get("full_scan_at")
+        last_full_dt = None
+        if isinstance(last_full_raw, str):
+            try:
+                parsed = datetime.fromisoformat(last_full_raw)
+                if parsed.tzinfo is None:
+                    last_full_dt = parsed
+            except ValueError:
+                pass
+        # 日程表が読めない・春休み等で active が空・初回・7日以上経過のいずれかなら全講義を開く
+        full = not active or last_full_dt is None or now - last_full_dt >= FULL_SCAN_EVERY
+        raw_keep = state.get("open_courses")
+        keep = {c for c in raw_keep if isinstance(c, str)} if isinstance(raw_keep, list) else set()
+        courses = await self._fetch_courses()
+        if not any(c.get("course_id") for c in courses):
+            raise PortalError("Ku-LMS の講義一覧が読めませんでした。")
+        opened, skipped = pick_courses(courses, None if full else active, keep)
+        items: list[dict] = []
+        open_courses = []
+        for info in opened:
+            html, _ = await self._request("POST", "/lms/homeHoml/linkKougi",
+                                          form={"kougiId": info["course_id"], "groupId": ""})
+            page = parse_course_page(html)
+            for lesson in page.get("lessons", []):
+                for mat in lesson.get("materials", []):
+                    if mat.get("material_id"):
+                        self._course_of[mat["material_id"]] = info["course_id"]
+            found = course_assignments(page, info)
+            # 公開中の未完了課題がある間は、期限が過ぎても次回の巡回対象に残す。
+            if found:
+                open_courses.append(info["course_id"])
+            items.extend(found)
+        _save_state({
+            "year": year,
+            "full_scan_at": now.isoformat(timespec="minutes") if full else last_full_raw,
+            "open_courses": open_courses,
+        })
+        self.assignments_info = {
+            "source": "courses",
+            "full_scan": full,
+            "active_quarters": sorted(active) if active else None,
+            "courses_checked": len(opened),
+            "courses_skipped": len(skipped),
+        }
+        return items
 
     def _remember(self, items: list[dict]) -> None:
         for a in items:
@@ -647,7 +878,7 @@ class Lms:
     def find_course(courses: list[dict], course: str) -> dict:
         """講義 ID(KOG…)か講義名(完全一致を優先し、なければ部分一致)から1つの講義を選ぶ。"""
         key = _clean(course)
-        usable = [c for c in courses if c["course_id"]]
+        usable = _unique_courses(courses)
         hits = [c for c in usable if c["course_id"] == key] or [c for c in usable if c["name"] == key] \
             or [c for c in usable if key.casefold() in c["name"].casefold()]
         if len(hits) == 1:
@@ -677,7 +908,7 @@ class Lms:
             for lesson in data.get("lessons", []):
                 for mat in lesson.get("materials", []):
                     if mat.get("material_id"):
-                        self._course_of[mat["material_id"]] = info["name"]
+                        self._course_of[mat["material_id"]] = info["course_id"]
             data.update(course_id=info["course_id"], course=info["name"], term=info["term"],
                         slot=f"{info['day']}{info['period'] or ''}", teacher=info["teacher"])
             return data
@@ -697,7 +928,7 @@ class Lms:
                 self._course_html = src
                 m = re.search(pattern, src)
                 if m:
-                    self._course_of[material_id] = info["name"]
+                    self._course_of[material_id] = info["course_id"]
             except LoginRequired:
                 raise
             except PortalError:
