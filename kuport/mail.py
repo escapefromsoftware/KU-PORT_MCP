@@ -133,8 +133,6 @@ class Mail:
         self.portal = portal
         # アカウント → (セッション id, そのときのブラウザの起動時刻)。ブラウザを開き直したら使わない
         self._sessions: dict[str, tuple[str, float]] = {}
-        # (アカウント, セッション id) → フォルダ一覧(フォルダ名→folder_id の解決に使い回す)
-        self._folders_cache: dict[tuple[str, str], list[dict]] = {}
 
     def _sid(self, account: str) -> str | None:
         entry = self._sessions.get(account)
@@ -211,24 +209,16 @@ class Mail:
         raise PortalError(f"{account}メールの応答を読み取れませんでした。")
 
     async def _folder(self, account: str, folder: str) -> dict:
+        # 同じセッションでも別画面で名前変更・削除・再作成されるので、古い名前から
+        # 別フォルダの ID を返さないよう、名前を解決するたびに一覧を取り直す。
+        folders = parse_folders(await self._call(account, "top_mailfolder", None))
         key = folder.strip().lower()
-        sid = self._sid(account)
-        folders = self._folders_cache.get((account, sid)) if sid else None
-        for refreshed in (False, True):
-            if folders is None:
-                folders = parse_folders(await self._call(account, "top_mailfolder", None))
-                cur_sid = self._sid(account)
-                if cur_sid:
-                    self._folders_cache[(account, cur_sid)] = folders
-            hits = [f for f in folders if (f["name"] or "").lower() == key] or [
-                f for f in folders if (f["path"] or "").lower() == key]
-            if len(hits) == 1:
-                return hits[0]
-            if refreshed:
-                names = ", ".join(f"{f['name']}({f['path']})" for f in folders)
-                raise PortalError(f"フォルダ「{folder}」を1つに決められません。フォルダ: {names}")
-            folders = None  # 新規フォルダ等の可能性があるので1回だけ取り直す
-        raise PortalError(f"フォルダ「{folder}」を1つに決められません。")
+        hits = [f for f in folders if (f["name"] or "").lower() == key] or [
+            f for f in folders if (f["path"] or "").lower() == key]
+        if len(hits) != 1:
+            names = ", ".join(f"{f['name']}({f['path']})" for f in folders)
+            raise PortalError(f"フォルダ「{folder}」を1つに決められません。フォルダ: {names}")
+        return hits[0]
 
     @staticmethod
     def _recipient_column(folder: dict) -> bool:

@@ -457,10 +457,8 @@ class Lms:
         page = await self.portal._start()
         sid = self._cached_sid()
         if sid:
-            if HOST in page.url and not self._is_lms_error(page.url) and SID_RE.search(page.url):
-                self._set_sid(SID_RE.search(page.url).group(1))
-                return page
-            # 別サイト(Ku-Port 等)にいた場合は SID 付きでホームを開き、セッションが生きていればそのまま使う
+            # 古い URL・DOM だけでは SID が有効か分からない。すでに LMS にいても、
+            # ホームへの要求で確認してから画面操作を始める(無効なら下で SSO をやり直す)。
             try:
                 await page.goto(f"{BASE}/lms/homeHoml/;SID={sid}", wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
                 if HOST in page.url and not self._is_lms_error(page.url) and (m := SID_RE.search(page.url)):
