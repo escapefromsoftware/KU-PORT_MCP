@@ -403,9 +403,26 @@ class Lms:
         self._course_html: str | None = None  # _open_material で最後に開いた講義の画面
         # 教材 ID → 講義名。課題一覧の画面はサーバーの応答に25秒ほどかかるので、一度分かった講義は講義の画面から開く
         self._course_of: dict[str, str] = {}
+        # (SID, ブラウザ起動時刻)。ブラウザを開き直すまで Ku-LMS のセッションを使い回す
+        self._sid_cache: tuple[str, float] | None = None
+        # (講義一覧, ブラウザ起動時刻)。講義 ID の解決に使い回す(courses() 自体は毎回最新を取る)
+        self._courses_cache: tuple[list[dict], float] | None = None
 
-    async def _logged_in_page(self) -> Page:
-        """Ku-LMS にログインしたページを返す。SECIOSS が未ログインなら Ku-Port 経由で自動ログインしてやり直す。"""
+    def _cached_sid(self) -> str | None:
+        if self._sid_cache and self._sid_cache[1] == self.portal._started_at:
+            return self._sid_cache[0]
+        return None
+
+    def _set_sid(self, sid: str) -> str:
+        self._sid_cache = (sid, self.portal._started_at)
+        return sid
+
+    @staticmethod
+    def _is_lms_error(url: str, status: int = 200) -> bool:
+        return status >= 400 or "lginLgir" in url or "/error/" in url or "secioss" in url
+
+    async def _sso_login(self) -> Page:
+        """Ku-LMS に統合認証でログインし、SID を記録してページを返す。"""
         for attempt in range(2):
             page = await self.portal.open_sso(TOP_URL, HOST)
             if "lginLgir" in page.url or "/error/" in page.url:
@@ -417,19 +434,77 @@ class Lms:
                 loop = asyncio.get_running_loop()
                 deadline = loop.time() + 30
                 while loop.time() < deadline:
-                    if HOST in page.url and "lginLgir" not in page.url and "/error/" not in page.url:
+                    if HOST in page.url and "lginLgir" not in page.url and "/error/" not in page.url and SID_RE.search(page.url):
                         break
                     if "secioss" in page.url and await page.locator(
                         "#username_input:visible, input[type='password']:visible"
                     ).count():
                         break
-                    await asyncio.sleep(0.5)
-            if HOST in page.url and "lginLgir" not in page.url and "/error/" not in page.url and SID_RE.search(page.url):
-                await self.portal._settle(page)
+                    await asyncio.sleep(0.1)
+            if HOST in page.url and "lginLgir" not in page.url and "/error/" not in page.url and (m := SID_RE.search(page.url)):
+                try:
+                    await page.wait_for_load_state("domcontentloaded", timeout=NAV_TIMEOUT_MS)
+                except Exception:
+                    pass
+                self._set_sid(m.group(1))
                 return page
             if attempt == 0:
-                await self.portal._goto_top()  # Ku-Port 経由で SECIOSS にログインしてから、もう一度開く
+                await self.portal._goto_top(for_menu=True, force=True)  # Ku-Port 経由で SECIOSS にログインしてから、もう一度開く
         raise LoginRequired(f"Ku-LMS にログインできませんでした(現在: {page.url})。" + manual_login_instructions())
+
+    async def _logged_in_page(self) -> Page:
+        """Ku-LMS にログインしたページを返す。既存の SID が生きていれば SSO をやり直さない。"""
+        page = await self.portal._start()
+        sid = self._cached_sid()
+        if sid:
+            # 古い URL・DOM だけでは SID が有効か分からない。すでに LMS にいても、
+            # ホームへの要求で確認してから画面操作を始める(無効なら下で SSO をやり直す)。
+            try:
+                await page.goto(f"{BASE}/lms/homeHoml/;SID={sid}", wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
+                if HOST in page.url and not self._is_lms_error(page.url) and (m := SID_RE.search(page.url)):
+                    self._set_sid(m.group(1))
+                    return page
+            except Exception:
+                pass
+            self._sid_cache = None
+        return await self._sso_login()
+
+    async def _request(self, method: str, path: str, form: dict | None = None,
+                       timeout: int = NAV_TIMEOUT_MS, relogin: bool = True) -> tuple[str, str]:
+        """ブラウザと同じ Cookie・SID で Ku-LMS に直接 HTTP リクエストを送る。セッション切れなら1回ログインし直す
+        (relogin=False ならログインし直さず、SID を忘れて PortalError にする)。"""
+        page = await self.portal._start()
+        for attempt in range(2 if relogin else 1):
+            sid = self._cached_sid()
+            if not sid:
+                page = await self._sso_login()
+                sid = self._sid(page)
+            url = f"{BASE}{path};SID={sid}"
+            if method == "GET":
+                resp = await page.context.request.get(url, timeout=timeout)
+            else:
+                resp = await page.context.request.post(url, form=form or {}, timeout=timeout)
+            if not self._is_lms_error(resp.url, resp.status):
+                return await resp.text(), resp.url
+            self._sid_cache = None
+            if attempt == 1 or not relogin:
+                raise PortalError(f"Ku-LMS の画面を開けませんでした(HTTP {resp.status}, {resp.url.split(';')[0]})。")
+        raise PortalError("Ku-LMS の画面を開けませんでした。")
+
+    async def _request_pair(self, first: tuple[str, str, dict | None], second: tuple[str, str, dict | None],
+                            timeout: int = NAV_TIMEOUT_MS) -> tuple[str, str]:
+        """1回目でサーバー側の検索条件を初期化し、2回目で中身を取る組を送る。2回目の途中でセッションが切れたら、
+        新しいセッションには検索条件がないので、2回目だけを送り直さずに組ごとやり直す(ログインし直すのは1回目)。"""
+        for attempt in range(2):
+            html1, _ = await self._request(*first)
+            try:
+                html2, _ = await self._request(*second, timeout=timeout, relogin=False)
+            except PortalError:
+                if attempt == 0 and self._cached_sid() is None:
+                    continue  # セッション切れ(SID を忘れた)。次の1回目でログインし直す
+                raise
+            return html1, html2
+        raise PortalError("Ku-LMS のセッションが続けて切れたため、読み取れませんでした。")
 
     @staticmethod
     def _sid(page: Page) -> str:
@@ -442,8 +517,6 @@ class Lms:
         """SID を付けて path を開く。wait_for(CSS セレクタ)があれば、それが現れるまで待つ
         (課題一覧などは読み込み後に JavaScript で表を描くため)。"""
         await page.goto(f"{BASE}{path};SID={self._sid(page)}", wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS)
-        if not wait_for:
-            await self.portal._settle(page)
         if "/error/" in page.url or "lginLgir" in page.url:
             raise PortalError(f"Ku-LMS の画面を開けませんでした(現在: {page.url.split(';')[0]})。")
         if wait_for:
@@ -454,18 +527,30 @@ class Lms:
                 pass  # 0件のときなど表が出ない画面もあるので、解析側で判断する
         return await self.portal._content(page)
 
-    async def _eval_nav(self, page: Page, script: str, url_part: str) -> str:
+    async def _eval_nav(self, page: Page, script: str, url_part: str, wait_for: str | None = None) -> str:
         """画面の JavaScript(フォーム送信)を実行し、url_part を含む画面に移るまで待って HTML を返す。"""
         async with page.expect_navigation(url=re.compile(re.escape(url_part)), wait_until="domcontentloaded",
                                           timeout=NAV_TIMEOUT_MS):
             await page.evaluate(script)
-        await self.portal._settle(page)
+        if wait_for:
+            try:
+                await page.wait_for_selector(wait_for, state="attached", timeout=15_000)
+            except Exception:
+                pass
         return await self.portal._content(page)
 
     async def assignments(self) -> list[dict]:
         async def op():
-            page = await self._logged_in_page()
-            items = parse_assignments(await self._goto(page, "/lms/klmsKlil/", "table.lms-loga-table tr td"))
+            # まず画面の初期 HTML を取ってサーバー側の検索条件を初期化してから、表の中身を直接 POST で取る
+            outer_html, table_html = await self._request_pair(
+                ("GET", "/lms/klmsKlil/", None),
+                ("POST", "/lms/klmsKlal/index", {
+                    "sortKey": "1", "page": "1", "limit": "1000",
+                    "findJokenChangeFlg": "false", "kyosycdList": "", "zumiNozoku": "",
+                }),
+                timeout=60_000,
+            )
+            items = parse_assignments(outer_html + "\n" + table_html)
             self._remember(items)
             return items
         return await self.portal._run(op)
@@ -479,7 +564,7 @@ class Lms:
         page = await self._logged_in_page()
         if "homeHoml" not in page.url:
             await self._goto(page, "/lms/homeHoml/")
-        html = await self._eval_nav(page, "openInfrInfl('00')", "/lms/infrInfl/")
+        html = await self._eval_nav(page, "openInfrInfl('00')", "/lms/infrInfl/", "a[onclick*='clickTitle']")
         if limit != 10:
             # 表示件数を変えてページを読み直す(画面の「n件表示」と同じフォームを送る)
             html = await self._eval_nav(page, f"""(() => {{
@@ -487,14 +572,15 @@ class Lms:
                 f.querySelector("[name='limit']").value = '{limit}';
                 f.querySelector("[name='page']").value = '1';
                 f.submit();
-            }})()""", "/lms/infrInfl/")
+            }})()""", "/lms/infrInfl/", "a[onclick*='clickTitle']")
         return page, html
 
     async def notices(self, limit: int = 20) -> dict:
         size = next((n for n in NOTICE_LIMITS if n >= limit), NOTICE_LIMITS[-1])
 
         async def op():
-            _, html = await self._notice_list_page(size)
+            form = {"infType": "00", "limit": str(size), "page": "1", "sortKey": "-6", "readFlg": "1"}
+            _, html = await self._request_pair(("POST", "/lms/infrInfl/", form), ("POST", "/lms/infrInal/index", form))
             data = parse_notice_list(html)
             data["items"] = data["items"][:limit]
             return data
@@ -516,12 +602,45 @@ class Lms:
 
     async def _home(self) -> tuple[Page, str]:
         page = await self._logged_in_page()
+        if "homeHoml" in page.url:
+            try:
+                await page.wait_for_selector(".lms-card", state="attached", timeout=10_000)
+            except Exception:
+                pass
+            html = await self.portal._content(page)
+            if "lms-card" in html:
+                return page, html
         return page, await self._goto(page, "/lms/homeHoml/", ".lms-card")
+
+    async def _fetch_courses(self) -> list[dict]:
+        # すでに SID があれば直接 HTTP で取る(ブラウザ画面を切り替えずに済む)
+        if not self._cached_sid():
+            page = await self._sso_login()
+            if "homeHoml" in page.url:
+                try:
+                    await page.wait_for_selector(".lms-card", state="attached", timeout=10_000)
+                except Exception:
+                    pass
+                items = parse_courses(await self.portal._content(page))
+                if items:
+                    self._courses_cache = (items, self.portal._started_at)
+                    return items
+        html, _ = await self._request("GET", "/lms/homeHoml/doIndex")
+        items = parse_courses(html)
+        self._courses_cache = (items, self.portal._started_at)
+        return items
+
+    async def _resolve_course(self, course: str) -> dict:
+        if self._courses_cache and self._courses_cache[1] == self.portal._started_at:
+            try:
+                return self.find_course(self._courses_cache[0], course)
+            except PortalError:
+                pass
+        return self.find_course(await self._fetch_courses(), course)
 
     async def courses(self) -> list[dict]:
         async def op():
-            _, html = await self._home()
-            return parse_courses(html)
+            return await self._fetch_courses()
         return await self.portal._run(op)
 
     @staticmethod
@@ -540,14 +659,25 @@ class Lms:
 
     async def _open_course(self, course: str) -> tuple[Page, str, dict]:
         page, home = await self._home()
-        info = self.find_course(parse_courses(home), course)
+        courses = parse_courses(home)
+        self._courses_cache = (courses, self.portal._started_at)
+        info = self.find_course(courses, course)
         html = await self._eval_nav(page, f"formSubmit('{info['course_id']}')", "LinkKougi")
         return page, html, info
 
     async def course_materials(self, course: str) -> dict:
         async def op():
-            _, html, info = await self._open_course(course)
+            info = await self._resolve_course(course)
+            html, _ = await self._request(
+                "POST",
+                "/lms/homeHoml/linkKougi",
+                form={"kougiId": info["course_id"], "groupId": ""},
+            )
             data = parse_course_page(html)
+            for lesson in data.get("lessons", []):
+                for mat in lesson.get("materials", []):
+                    if mat.get("material_id"):
+                        self._course_of[mat["material_id"]] = info["name"]
             data.update(course_id=info["course_id"], course=info["name"], term=info["term"],
                         slot=f"{info['day']}{info['period'] or ''}", teacher=info["teacher"])
             return data
@@ -657,8 +787,7 @@ class Lms:
                 if sub is None:
                     raise PortalError(f"「{lesson}」という授業が {name} にありません(list_lms_materials の title を指定してください)。")
             elif course and re.fullmatch(r"KOG\d+", course.strip()):
-                _, home = await self._home()
-                name = self.find_course(parse_courses(home), course)["name"]
+                name = (await self._resolve_course(course))["name"]
             dest = download_dir / safe_name(name, "その他")
             if sub:
                 dest = dest / sub

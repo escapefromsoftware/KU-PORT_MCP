@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import secrets
@@ -681,7 +682,8 @@ async def get_library_calendar(campus: Campus | None = None, date: str | None = 
         raise ToolError("days は 1〜62 で指定してください。")
     start = _parse_date(date, required=False) or now_jst().date()
     campuses = [campus] if campus else list(lib.LIBRARY_CALENDARS)
-    return {c: await lib.library_calendar(c, start, days) for c in campuses}
+    results = await asyncio.gather(*(lib.library_calendar(c, start, days) for c in campuses))
+    return dict(zip(campuses, results))
 
 
 @mcp.tool(annotations=READ_ONLY)
@@ -1354,6 +1356,22 @@ async def get_daily_brief(date: str | None = None, include_buses: bool | None = 
     1回で多くの画面を開くので数十秒かかる。
     """
     day = _parse_date(date, required=False) or now_jst().date()
+    # ブラウザを使わない公開 HTTP 取得(図書館カレンダー・ICT お知らせ)はブラウザ操作と並行して進める
+    cal_tasks = {c: asyncio.create_task(lib.library_calendar(c, day, 1)) for c in lib.LIBRARY_CALENDARS}
+    ict_task = asyncio.create_task(lib._http_get(lib.ICT_TOP))
+    bg_tasks = [*cal_tasks.values(), ict_task]
+    try:
+        return await _daily_brief(day, include_buses, cal_tasks, ict_task)
+    finally:
+        # ログインが要る・呼び出しが取り消されたなどで途中で終わっても、裏の取得を止めて結果を回収する
+        # (回収しないと "Task exception was never retrieved" の警告が出る)
+        for t in bg_tasks:
+            t.cancel()  # 終わっているタスクには何もしない
+        await asyncio.gather(*bg_tasks, return_exceptions=True)
+
+
+async def _daily_brief(day: Date, include_buses: bool | None, cal_tasks: dict[str, asyncio.Task],
+                       ict_task: asyncio.Task) -> dict[str, Any]:
     brief: dict[str, Any] = {"date": day.isoformat(), "weekday": "月火水木金土日"[day.weekday()], "errors": {}}
 
     async def part(name: str, coro):
@@ -1401,12 +1419,12 @@ async def get_daily_brief(date: str | None = None, include_buses: bool | None = 
             if start <= datetime.fromisoformat(it["deadline"]) <= start + timedelta(days=3)
         ]
     calendars = {}
-    for campus in lib.LIBRARY_CALENDARS:
-        cal = await part(f"library_{campus}", lib.library_calendar(campus, day, 1))
+    for campus, task in cal_tasks.items():
+        cal = await part(f"library_{campus}", task)
         if cal:
             calendars[campus] = cal[0]["status"] + ("(定期試験期間)" if cal[0]["exam_period"] else "")
     brief["library"] = calendars
-    ict = await part("ict_notices", lib._http_get(lib.ICT_TOP))
+    ict = await part("ict_notices", ict_task)
     if ict:
         brief["ict_notices"] = [it for items in lib.parse_ict_top(ict).values() for it in items
                                 if day in _notice_days(it)]

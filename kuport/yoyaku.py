@@ -337,7 +337,6 @@ class Reservations:
         """ボタンを押してフォーム送信し、次の画面が表示されるまで待って HTML を返す。"""
         async with page.expect_navigation(wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS):
             await locator.click()
-        await self.portal._settle(page, 8_000)
         return await self.portal._content(page)
 
     async def _click_accepting_dialog(self, page: Page, locator) -> None:
@@ -537,7 +536,6 @@ class Reservations:
                 }""",
                 [sid, sk],
             )
-        await self.portal._settle(page, 8_000)
         return await self.portal._content(page)
 
     async def lsc_slots(self, subject: str, weeks: int) -> dict:

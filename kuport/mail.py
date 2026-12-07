@@ -146,7 +146,6 @@ class Mail:
         page: Page = await self.portal._start()
         for attempt in range(2):
             await page.goto(base + "/", wait_until="domcontentloaded")
-            await self.portal._settle(page, 8_000)
             button = page.locator("a, button", has_text="PC版ログイン")
             if await button.count():
                 await button.first.click()
@@ -157,6 +156,11 @@ class Mail:
                     sid = parse_qs(urlsplit(page.url).query).get("id", [None])[0]
                     if sid:
                         self._sessions[account] = (sid, self.portal._started_at)
+                        # top 画面が裏で走らせる XHR が後続の API 呼び出しとサーバー側で競合するのを防ぐ
+                        try:
+                            await page.goto("about:blank", wait_until="commit")
+                        except Exception:
+                            pass
                         return sid
                 if "otplogin" in page.url:
                     raise LoginRequired("ワンタイムパスワード(多要素認証)が必要です。" + manual_login_instructions())
@@ -175,9 +179,9 @@ class Mail:
                     raise
                 except Exception:
                     pass
-                await asyncio.sleep(0.5)
+                await asyncio.sleep(0.1)
             if attempt == 0:
-                await self.portal._goto_top()  # Ku-Port 経由で統合認証にログインしてからやり直す
+                await self.portal._goto_top(for_menu=True, force=True)  # Ku-Port 経由で統合認証にログインしてからやり直す
         raise LoginRequired(f"{account}メールに統合認証でログインできませんでした。" + manual_login_instructions())
 
     async def _call(self, account: str, path: str, form: dict | None = None) -> str:
@@ -205,6 +209,8 @@ class Mail:
         raise PortalError(f"{account}メールの応答を読み取れませんでした。")
 
     async def _folder(self, account: str, folder: str) -> dict:
+        # 同じセッションでも別画面で名前変更・削除・再作成されるので、古い名前から
+        # 別フォルダの ID を返さないよう、名前を解決するたびに一覧を取り直す。
         folders = parse_folders(await self._call(account, "top_mailfolder", None))
         key = folder.strip().lower()
         hits = [f for f in folders if (f["name"] or "").lower() == key] or [
