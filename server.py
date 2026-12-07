@@ -1356,26 +1356,32 @@ async def get_daily_brief(date: str | None = None, include_buses: bool | None = 
     1回で多くの画面を開くので数十秒かかる。
     """
     day = _parse_date(date, required=False) or now_jst().date()
-    brief: dict[str, Any] = {"date": day.isoformat(), "weekday": "月火水木金土日"[day.weekday()], "errors": {}}
+    # ブラウザを使わない公開 HTTP 取得(図書館カレンダー・ICT お知らせ)はブラウザ操作と並行して進める
+    cal_tasks = {c: asyncio.create_task(lib.library_calendar(c, day, 1)) for c in lib.LIBRARY_CALENDARS}
+    ict_task = asyncio.create_task(lib._http_get(lib.ICT_TOP))
+    bg_tasks = [*cal_tasks.values(), ict_task]
+    try:
+        return await _daily_brief(day, include_buses, cal_tasks, ict_task)
+    finally:
+        # ログインが要る・呼び出しが取り消されたなどで途中で終わっても、裏の取得を止めて結果を回収する
+        # (回収しないと "Task exception was never retrieved" の警告が出る)
+        for t in bg_tasks:
+            t.cancel()  # 終わっているタスクには何もしない
+        await asyncio.gather(*bg_tasks, return_exceptions=True)
 
-    bg_tasks: list[asyncio.Task] = []
+
+async def _daily_brief(day: Date, include_buses: bool | None, cal_tasks: dict[str, asyncio.Task],
+                       ict_task: asyncio.Task) -> dict[str, Any]:
+    brief: dict[str, Any] = {"date": day.isoformat(), "weekday": "月火水木金土日"[day.weekday()], "errors": {}}
 
     async def part(name: str, coro):
         try:
             return await coro
         except LoginRequired:
-            for t in bg_tasks:
-                if not t.done():
-                    t.cancel()
             raise  # ログインが要るときは、手順を省略せずにそのまま伝える(残りの画面も開けないため)
         except Exception as e:
             brief["errors"][name] = str(e)[:300]
             return None
-
-    # ブラウザを使わない公開 HTTP 取得(図書館カレンダー・ICT お知らせ)はブラウザ操作と並行して進める
-    cal_tasks = {c: asyncio.create_task(lib.library_calendar(c, day, 1)) for c in lib.LIBRARY_CALENDARS}
-    ict_task = asyncio.create_task(lib._http_get(lib.ICT_TOP))
-    bg_tasks.extend([*cal_tasks.values(), ict_task])
 
     timetable = await part("classes", portal.timetable())
     classes = []

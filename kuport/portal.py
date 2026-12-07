@@ -247,6 +247,16 @@ class Portal:
         except Exception:
             return False
 
+    @staticmethod
+    async def _has_screen(page: Page, code: str) -> bool:
+        """今の画面に画面コード [code] が出ているか(_wait_screen が成功とみなすのと同じ基準)。"""
+        try:
+            return bool(await page.evaluate(
+                "(m) => !!document.documentElement && document.documentElement.textContent.includes(m)", f"[{code}]"
+            ))
+        except Exception:
+            return False
+
     async def _wait_screen(self, page: Page, code: str, timeout_ms: int = NAV_TIMEOUT_MS) -> str:
         """本文に画面コード [code] が出るまで待って HTML を返す。"""
         loop = asyncio.get_running_loop()
@@ -405,6 +415,10 @@ class Portal:
     async def _open_menu(self, label: str, code: str) -> Page:
         """上部メニューの項目(表示文字で指定)を開き、画面 code になるまで待つ。"""
         page = await self._goto_top(for_menu=True)
+        if await self._has_screen(page, code):
+            # すでに同じ画面にいると、押したメニューの遷移が終わる前でも [code] が見つかって成功に見え、
+            # 前の検索条件(年度・キーワードなど)のままの古い画面を読んでしまう。トップを開き直してから押す
+            page = await self._goto_top(for_menu=True, force=True)
         # サブメニューは非表示なので、クリックイベントを直接送る(onclick → フォーム送信で遷移)。
         # すでに Ku-Port にいるときはそのままメニューを押し、失敗したらトップを開き直してやり直す
         for attempt in range(3):

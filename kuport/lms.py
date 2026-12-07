@@ -470,10 +470,11 @@ class Lms:
         return await self._sso_login()
 
     async def _request(self, method: str, path: str, form: dict | None = None,
-                       timeout: int = NAV_TIMEOUT_MS) -> tuple[str, str]:
-        """ブラウザと同じ Cookie・SID で Ku-LMS に直接 HTTP リクエストを送る。セッション切れなら1回ログインし直す。"""
+                       timeout: int = NAV_TIMEOUT_MS, relogin: bool = True) -> tuple[str, str]:
+        """ブラウザと同じ Cookie・SID で Ku-LMS に直接 HTTP リクエストを送る。セッション切れなら1回ログインし直す
+        (relogin=False ならログインし直さず、SID を忘れて PortalError にする)。"""
         page = await self.portal._start()
-        for attempt in range(2):
+        for attempt in range(2 if relogin else 1):
             sid = self._cached_sid()
             if not sid:
                 page = await self._sso_login()
@@ -486,9 +487,24 @@ class Lms:
             if not self._is_lms_error(resp.url, resp.status):
                 return await resp.text(), resp.url
             self._sid_cache = None
-            if attempt == 1:
+            if attempt == 1 or not relogin:
                 raise PortalError(f"Ku-LMS の画面を開けませんでした(HTTP {resp.status}, {resp.url.split(';')[0]})。")
         raise PortalError("Ku-LMS の画面を開けませんでした。")
+
+    async def _request_pair(self, first: tuple[str, str, dict | None], second: tuple[str, str, dict | None],
+                            timeout: int = NAV_TIMEOUT_MS) -> tuple[str, str]:
+        """1回目でサーバー側の検索条件を初期化し、2回目で中身を取る組を送る。2回目の途中でセッションが切れたら、
+        新しいセッションには検索条件がないので、2回目だけを送り直さずに組ごとやり直す(ログインし直すのは1回目)。"""
+        for attempt in range(2):
+            html1, _ = await self._request(*first)
+            try:
+                html2, _ = await self._request(*second, timeout=timeout, relogin=False)
+            except PortalError:
+                if attempt == 0 and self._cached_sid() is None:
+                    continue  # セッション切れ(SID を忘れた)。次の1回目でログインし直す
+                raise
+            return html1, html2
+        raise PortalError("Ku-LMS のセッションが続けて切れたため、読み取れませんでした。")
 
     @staticmethod
     def _sid(page: Page) -> str:
@@ -526,14 +542,12 @@ class Lms:
     async def assignments(self) -> list[dict]:
         async def op():
             # まず画面の初期 HTML を取ってサーバー側の検索条件を初期化してから、表の中身を直接 POST で取る
-            outer_html, _ = await self._request("GET", "/lms/klmsKlil/")
-            table_html, _ = await self._request(
-                "POST",
-                "/lms/klmsKlal/index",
-                form={
+            outer_html, table_html = await self._request_pair(
+                ("GET", "/lms/klmsKlil/", None),
+                ("POST", "/lms/klmsKlal/index", {
                     "sortKey": "1", "page": "1", "limit": "1000",
                     "findJokenChangeFlg": "false", "kyosycdList": "", "zumiNozoku": "",
-                },
+                }),
                 timeout=60_000,
             )
             items = parse_assignments(outer_html + "\n" + table_html)
@@ -566,8 +580,7 @@ class Lms:
 
         async def op():
             form = {"infType": "00", "limit": str(size), "page": "1", "sortKey": "-6", "readFlg": "1"}
-            await self._request("POST", "/lms/infrInfl/", form=form)
-            html, _ = await self._request("POST", "/lms/infrInal/index", form=form)
+            _, html = await self._request_pair(("POST", "/lms/infrInfl/", form), ("POST", "/lms/infrInal/index", form))
             data = parse_notice_list(html)
             data["items"] = data["items"][:limit]
             return data

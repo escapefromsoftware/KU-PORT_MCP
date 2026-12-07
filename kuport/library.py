@@ -376,7 +376,9 @@ async def _get_ical(cid: str) -> str:
     if hit and now - hit[0] < _ICAL_TTL_S:
         return hit[1]
     text = await _http_get(_GCAL.format(cid))
-    _ICAL_CACHE[cid] = (now, text)
+    # エラーのページが返ってきたときは覚えない(覚えると10分間そのエラーのままになる)
+    if "BEGIN:VCALENDAR" in text[:1000]:
+        _ICAL_CACHE[cid] = (time.monotonic(), text)
     return text
 
 
@@ -421,17 +423,19 @@ class Library:
             raise PortalError(f"書誌 {bibid} が見つかりません。search_library の bibid(BB で始まる番号)を渡してください。")
         return data
 
-    async def _login(self) -> Page:
-        """OPAC に統合認証でログインした状態にする。利用者サービスを開くとSSOを経由して戻ってくる。"""
+    async def _login(self, reuse: bool = False) -> Page:
+        """OPAC に統合認証でログインした状態にする。利用者サービスを開くとSSOを経由して戻ってくる。
+        reuse=True なら、開いたままの OPAC の画面がログイン済みに見えればそのまま使う。ただしサーバー側のセッションが
+        切れていても画面はログイン済みのまま残るので、使う側で結果を確かめ、だめなら reuse=False でやり直すこと。"""
         page = await self.portal._start()
-        try:
-            if OPAC_HOST in page.url and await page.locator("#head_askform").count() and await page.locator(
-                ".loginArea #useInfoLink, .loginArea [onclick*='opacLogoff']"
-            ).count():
-                return page
-        except Exception:
-            pass
+        if reuse and await self._looks_logged_in(page):
+            return page
         for attempt in range(2):
+            # 遷移が失敗・中断したときに、残っている前の画面のログイン表示を成功と見誤らないよう、前の画面に印を付ける
+            try:
+                await page.evaluate("() => { window.__kuportOldPage = true; }")
+            except Exception:
+                pass
             try:
                 await page.goto(ASK_MENU, wait_until="domcontentloaded")
             except Exception:
@@ -444,7 +448,7 @@ class Library:
                     # ログイン済みなら画面上部に利用者名(#useInfoLink)とログアウト(opacLogoff)が出る
                     if OPAC_HOST in page.url and await page.locator(
                         ".loginArea #useInfoLink, .loginArea [onclick*='opacLogoff']"
-                    ).count():
+                    ).count() and not await page.evaluate("() => !!window.__kuportOldPage"):
                         return page
                     if "secioss" in page.url and await page.locator(
                         "#username_input:visible, input[type='password']:visible"
@@ -457,22 +461,44 @@ class Library:
                 await self.portal._goto_top(for_menu=True, force=True)  # Ku-Port 経由で統合認証にログインしてからやり直す
         raise LoginRequired("図書館(工手の泉)に統合認証でログインできませんでした。" + manual_login_instructions())
 
+    @staticmethod
+    async def _looks_logged_in(page: Page) -> bool:
+        """開いたままの OPAC の画面がログイン済みに見えるか(画面だけで判断。サーバー側のセッションは確かめない)。"""
+        try:
+            return OPAC_HOST in page.url and bool(await page.locator("#head_askform").count()) and bool(
+                await page.locator(".loginArea #useInfoLink, .loginArea [onclick*='opacLogoff']").count())
+        except Exception:
+            return False
+
     async def _nav(self, page: Page, action) -> str:
         async with page.expect_navigation(wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS):
             await action()
         return await self.portal._content(page)
 
     async def _usage_html(self) -> str:
-        page = await self._login()
-        if not await page.locator("#head_askform").count():
-            raise PortalError("利用状況のフォームが見つかりません。OPAC の画面構成が変わった可能性があります。")
-        # 本来は別ウィンドウで開くフォームなので、同じタブに送り直す
-        html = await self._nav(page, lambda: page.evaluate(
-            "() => { const f = document.querySelector('#head_askform'); f.target = '_self'; f.submit(); }"
-        ))
-        if "利用状況一覧" not in html:
-            raise PortalError("利用状況一覧を開けませんでした。" + _opac_message(html))
-        return html
+        # まず開いたままの OPAC の画面を使い、読めなければ(セッション切れなど)ログインを確かめ直して1回だけやり直す。
+        # 開いたままの画面がなければ、はじめからログインを確かめるので、やり直さない
+        reusable = await self._looks_logged_in(await self.portal._start())
+        for reuse in ((True, False) if reusable else (False,)):
+            page = await self._login(reuse=reuse)
+            if not await page.locator("#head_askform").count():
+                if reuse:
+                    continue
+                raise PortalError("利用状況のフォームが見つかりません。OPAC の画面構成が変わった可能性があります。")
+            try:
+                # 本来は別ウィンドウで開くフォームなので、同じタブに送り直す
+                html = await self._nav(page, lambda: page.evaluate(
+                    "() => { const f = document.querySelector('#head_askform'); f.target = '_self'; f.submit(); }"
+                ))
+            except Exception:
+                if reuse:
+                    continue
+                raise
+            if "利用状況一覧" in html:
+                return html
+            if not reuse:
+                raise PortalError("利用状況一覧を開けませんでした。" + _opac_message(html))
+        raise PortalError("利用状況一覧を開けませんでした。")
 
     async def usage(self) -> dict:
         async def op():
