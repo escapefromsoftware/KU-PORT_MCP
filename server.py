@@ -1012,26 +1012,32 @@ def _lms_due(items: list[dict], days: int | None, include_no_deadline: bool, inc
 
 @mcp.tool(annotations=READ_ONLY)
 async def list_lms_assignments(
-    days: int | None = None, include_no_deadline: bool = False, include_learning_support: bool = False
+    days: int | None = None, include_no_deadline: bool = False, include_learning_support: bool = False,
+    full_check: bool = False,
 ) -> dict[str, Any]:
-    """Ku-LMS の課題一覧から、まだ済んでいないレポート・テスト・アンケートを期限の近い順に返す。
+    """Ku-LMS の課題のうち、まだ済んでいないレポート・テスト・アンケートを期限の近い順に返す。
 
-    Ku-LMS の「課題一覧」画面(レポート/テスト/アンケート、実施済を除く)を読む。開くだけでは「参照済」にならない。
+    講義ごとの画面を順に開いて集める(10秒前後)。開く講義は、大学の授業日程表から決めた今のクォーターの講義と、
+    前回済んでいない課題があった講義、開講期が「その他」などの講義。7日に1度はすべての講義を開く。
+    講義の画面が読めなかったときは Ku-LMS の「課題一覧」画面を読む(25秒ほどかかる)。開くだけでは「参照済」にならない。
     days: 今から何日以内に期限が来るものだけにするか(省略時は期限が先のものすべて)。
     include_no_deadline: 期限の設定がないものも含める(既定は除く)。
     include_learning_support: 学習支援センターの自習用テスト(数学・英語・物理で100件以上ある)も含める(既定は除く)。
+    full_check: True なら講義の画面ではなく「課題一覧」画面を読む(取りこぼしが心配なとき)。
     各件: deadline(日本時間。画面の「24:00」は翌日 0:00)、hours_left(残り時間)、kind(レポート/テスト/アンケート)、
     title、status(未提出/未実施/未参照/未回答/実施中)、course、term、slot(曜日時限)、teacher、
     material_id(レポートなら get_lms_material・submit_lms_report に渡せる)。
+    source: どう集めたか(courses=講義の画面、assignment_list=課題一覧画面)と、開いた講義の数など。
     """
     if days is not None and days < 0:
         raise ToolError("days は 0 以上で指定してください。")
-    items = await lms.assignments()
+    items = await lms.assignments(full_check=full_check)
     due = _lms_due(items, days, include_no_deadline, include_learning_support)
     return {
         "as_of": now_jst().isoformat(timespec="minutes"),
         "count": len(due),
         "total_on_lms": len(items),
+        "source": dict(lms.assignments_info),
         "assignments": [{k: v for k, v in it.items() if k != "material_type"} for it in due],
     }
 
