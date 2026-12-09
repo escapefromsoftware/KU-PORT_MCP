@@ -162,7 +162,7 @@ class Mail:
                         except Exception:
                             pass
                         return sid
-                if "otplogin" in page.url:
+                if "otplogin" in page.url and await self.portal._otp_required(page):
                     raise LoginRequired("ワンタイムパスワード(多要素認証)が必要です。" + manual_login_instructions())
                 try:
                     if "secioss" in page.url and await page.locator(

@@ -44,6 +44,7 @@ TAKEOVER_TIMEOUT_S = 45
 
 # 画面遷移や Ajax の待ち時間(ミリ秒)
 NAV_TIMEOUT_MS = 30_000
+OTP_TRANSITION_GRACE_S = 5.0
 SCREEN_CODE_RE = re.compile(r"\[([A-Z][a-z]{2}\d{3})\]")
 
 
@@ -350,6 +351,26 @@ class Portal:
         await self._wait_portal_ready(page, need_top=not for_menu, timeout_s=10.0)
         return page
 
+    async def _otp_required(self, page: Page) -> bool:
+        """OTP URL は認証済みでも一瞬通る。自動転送を待ってから手動認証と判断する。"""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + OTP_TRANSITION_GRACE_S
+        while True:
+            try:
+                pending = "otplogin" in page.url or bool(await page.locator(
+                    "#otp_send_button:visible, #otp_resend_button:visible, "
+                    "input[name*='otp' i]:visible, input[id*='otp' i]:visible"
+                ).count())
+                if not pending:
+                    return False
+                if loop.time() >= deadline:
+                    return True
+            except Exception:
+                # 転送中は DOM を読めないことがある。読み取り失敗を OTP 要求と決めつけない。
+                if loop.time() >= deadline:
+                    return False
+            await asyncio.sleep(min(0.1, max(0, deadline - loop.time())))
+
     async def _login(self, page: Page) -> None:
         """統合認証(SECIOSS)でユーザー名 → パスワードを入力する。ワンタイムパスワードが出たら手動に回す。"""
         manual = manual_login_instructions()
@@ -375,16 +396,9 @@ class Portal:
                 except Exception:
                     pass  # 画面遷移中の一時的なエラーは無視して次のループで再確認
                 continue
-            # ワンタイムパスワード/多要素認証の画面(URL が otplogin.cgi になる)
-            if "otplogin" in page.url:
+            if await self._otp_required(page):
                 raise LoginRequired("ワンタイムパスワード(多要素認証)が必要です。" + manual)
             try:
-                # ワンタイムパスワードの画面(送信ボタンが表示される、または入力欄がある)
-                otp_btn = page.locator("#otp_send_button:visible, #otp_resend_button:visible")
-                otp_input = page.locator("input[name*='otp' i]:visible, input[id*='otp' i]:visible")
-                if await otp_btn.count() or await otp_input.count():
-                    raise LoginRequired("ワンタイムパスワードが必要です。" + manual)
-
                 user = page.locator("#username_input:visible")
                 pw = page.locator("input[type='password']:visible")
                 if not user_done and await user.count():
