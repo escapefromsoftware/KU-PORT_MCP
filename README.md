@@ -1,7 +1,7 @@
 # KUPORT-MCP
 
 工学院大学の学生ポータル **Ku-Port** を、Claude・ChatGPT（Codex）・Antigravity などの MCP クライアントから使えるようにする非公式の MCP サーバーです。
-Ku-Port には API がないため、Playwright で Microsoft Edge（または Google Chrome）を操作して画面を読み取ります。
+Ku-Port には API がないため、Playwright で Microsoft Edge・Google Chrome・Chromium のどれかを操作して画面を読み取ります。
 
 > **非公式ツールです。** 大学・ポータル提供元とは無関係です。利用は自己責任で、大学の情報システム利用規程に従ってください。
 > ログイン情報・成績などはすべて自分の PC の中だけで扱い、外部に公開しない設計にしています（後述）。
@@ -138,12 +138,25 @@ Webプリントのログインは統合認証と同じ ID・パスワード（`.
 
 ## 必要なもの
 
-- Windows と Microsoft Edge（既定）または Google Chrome
-  - Chrome を使うときは `.env` に `KUPORT_BROWSER=chrome` と書きます。プロファイルは Edge と別の `profile-chrome/` になります（初回はログインし直しになることがあります）
+- Windows、または Linux（Ubuntu 22.04 以降を想定）
+  - Linux は、依存パッケージと OS ごとの処理の単体テストまでの確認で、実際の Ubuntu ではまだ動かしていません。うまくいかないところがあれば Issue で教えてください。
+- ブラウザ（`.env` の `KUPORT_BROWSER` で選べます）
+
+  | `KUPORT_BROWSER` | ブラウザ | プロファイル |
+  |---|---|---|
+  | `msedge` | Microsoft Edge（Windows の既定。標準で入っている） | `profile/` |
+  | `chromium` | Chromium（Linux の既定。セットアップの中で入れる） | `profile-chromium/` |
+  | `chrome` | Google Chrome | `profile-chrome/` |
+
+  ブラウザを変えるとプロファイルも別になるので、初回はログインし直しになることがあります。
 - Python 3.10 以上
 - Ku-Port のアカウント（統合認証のユーザー名・パスワード）
 
 ## セットアップ
+
+`.venv`（このツール専用の Python の置き場所）はリポジトリに入っていません。下の手順の中で、自分の PC に作ります。
+
+### Windows（PowerShell）
 
 ```powershell
 git clone https://github.com/escapefromsoftware/KU-PORT_MCP.git
@@ -153,7 +166,40 @@ python -m venv .venv
 copy .env.example .env
 ```
 
-`.env` に次を書きます（`.env` は git 管理外です）。
+`python` が見つからないと出たら、[python.org](https://www.python.org/downloads/) から Python を入れ、PowerShell を開き直してください。
+
+### Ubuntu などの Linux
+
+```bash
+sudo apt update && sudo apt install -y git python3-venv
+git clone https://github.com/escapefromsoftware/KU-PORT_MCP.git
+cd KU-PORT_MCP
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m playwright install --with-deps chromium
+cp .env.example .env
+chmod 600 .env
+```
+
+- `playwright install` は、Chromium と動作に必要なライブラリを入れます（途中で `sudo` のパスワードを聞かれます）。`--with-deps` が使えるのは Ubuntu と Debian です。ほかのディストリビューションでは `--with-deps` を外し、足りないライブラリを自分で入れてください。
+- `chmod 600` は、パスワードを書く `.env` を自分だけが読めるようにする設定です。
+- `ensurepip is not available` と出たら `python3-venv` が入っていません。入れてから、`.venv` を消して作り直してください。
+
+### `.venv` を使わない場合
+
+必要なものを入れた Python なら、`.venv` でなくても動きます（conda の環境など）。
+
+```powershell
+python -m pip install -r requirements.txt
+python -c "import sys; print(sys.executable)"
+```
+
+2行目で表示された Python の場所を、このあとの説明の `.venv` の Python と読み替えてください。
+Ubuntu 23.04 以降では、システムの Python に直接入れようとすると `externally-managed-environment` というエラーになるので、上の `.venv` を使う手順にしてください。
+
+### `.env` を書く
+
+`.env` に次を書きます（`.env` は git 管理外です。`.env.example` のほうは公開されるので、パスワードを書かないでください）。
 
 ```
 PORTAL_URL=https://ku-port.sc.kogakuin.ac.jp/
@@ -166,15 +212,38 @@ KUPORT_PASSWORD=パスワード
 新しい環境では、初回に多要素認証（ワンタイムパスワード）を求められることがあります。次を実行し、開いたブラウザで手動ログインしてから、ターミナルで `q` を押して閉じてください。
 
 ```powershell
+# Windows
 .\.venv\Scripts\python.exe capture.py
 ```
 
-以降はブラウザのプロファイル（`profile/`）に認証済みの記録が残り、ID・パスワードだけで自動ログインできます。
+```bash
+# Linux
+.venv/bin/python capture.py
+```
+
+以降はブラウザのプロファイル（`profile/` など）に認証済みの記録が残り、ID・パスワードだけで自動ログインできます。
 ツールが「ワンタイムパスワードが必要です」と返したときも、同じ手順でログインし直してください。
+
+### 画面のない Linux サーバー
+
+普段の動作に画面は要りません（`.env` の `KUPORT_HEADLESS=1`）。画面が要るのは、上の手動ログインのときだけです。次のどちらかでログインしてください（どちらもまだ試していません）。
+
+- 手元の PC から `ssh -X ユーザー名@サーバー` でつなぎ、`capture.py` を実行する（手元の PC に、Linux の画面を表示する X サーバーが必要）。
+- 画面のある Linux で同じようにセットアップしてログインし、ブラウザを閉じてから `profile-chromium/` をサーバーにコピーする。Windows のプロファイルは、Cookie が Windows 専用の方法で暗号化されているので使えません。
+
+プロファイルにはログイン済みの情報が入っています。コピーするときは `scp` などの暗号化された方法を使い、ほかの人が読める場所に置かないでください。
 
 ## MCP クライアントへの登録
 
-以下の `<PATH>` は、このリポジトリを置いたフォルダの絶対パスに置き換えてください（例: `C:\Users\you\KU-PORT_MCP`）。
+以下の `<PATH>` は、このリポジトリを置いたフォルダの絶対パスに置き換えてください（例: `C:\Users\you\KU-PORT_MCP`、`/home/you/KU-PORT_MCP`）。
+例は Windows の書き方です。Linux では次のように読み替えてください。
+
+| | Windows | Linux |
+|---|---|---|
+| Python | `<PATH>\.venv\Scripts\python.exe` | `<PATH>/.venv/bin/python` |
+| サーバー | `<PATH>\server.py` | `<PATH>/server.py` |
+| Antigravity の設定 | `%USERPROFILE%\.gemini\config\mcp_config.json` | `~/.gemini/config/mcp_config.json` |
+| Codex の設定 | `%USERPROFILE%\.codex\config.toml` | `~/.codex/config.toml` |
 
 > **複数のクライアントで同時に使う場合**は、クライアントごとに `KUPORT_PROFILE_DIR` で別のプロファイルを指定してください。同じプロファイルは同時に1つのブラウザしか開けません。
 > 新しいプロファイルは初回に OTP が要りますが、どのブラウザも開いていないときにログイン済みの `profile/` をコピーすれば省略できます。
@@ -188,7 +257,13 @@ KUPORT_PASSWORD=パスワード
 ### Claude Code
 
 ```powershell
+# Windows
 claude mcp add -s user kuport -- <PATH>\.venv\Scripts\python.exe <PATH>\server.py
+```
+
+```bash
+# Linux
+claude mcp add -s user kuport -- <PATH>/.venv/bin/python <PATH>/server.py
 ```
 
 `-s user` を付けないと、コマンドを実行したフォルダ専用の登録になります。
@@ -271,7 +346,13 @@ ChatGPT デスクトップアプリ（または Codex CLI）を再起動し、Co
 新しいプロファイル（`profile-codex`）は初回にワンタイムパスワードが要るので、「ワンタイムパスワードが必要です」と出たら次でログインしてください。
 
 ```powershell
+# Windows
 $env:KUPORT_PROFILE_DIR = "profile-codex"; .\.venv\Scripts\python.exe capture.py
+```
+
+```bash
+# Linux
+KUPORT_PROFILE_DIR=profile-codex .venv/bin/python capture.py
 ```
 
 ## スマホから使う

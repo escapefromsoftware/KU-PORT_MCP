@@ -1,6 +1,6 @@
 """Ku-Port(工学院大学 学生ポータル)の MCP サーバー。
 
-起動: .venv\\Scripts\\python.exe server.py   (stdio で MCP クライアントとつなぐ)
+起動: python server.py   (README の手順で入れた .venv などの Python を使う。stdio で MCP クライアントとつなぐ)
 ブラウザ操作は kuport/portal.py、HTML の解析は kuport/parsers.py が担当する。
 """
 
@@ -380,11 +380,11 @@ async def get_vacant_rooms(
     include_bookings=True で、各教室の予約(授業名など)も返す。
     """
     try:
-        day = datetime.strptime(date.strip().replace("/", "-"), "%Y-%m-%d").date() if date else Date.today()
+        day = datetime.strptime(date.strip().replace("/", "-"), "%Y-%m-%d").date() if date else now_jst().date()
     except ValueError:
         raise ToolError("date は YYYY-MM-DD の形式で指定してください。") from None
     if from_time is None:
-        now = datetime.now()
+        now = now_jst()
         from_time = now.strftime("%H:%M") if day == now.date() else "09:00"
     start, end = parsers.to_minutes(from_time), parsers.to_minutes(to_time)
     if start is None or end is None or start >= end:

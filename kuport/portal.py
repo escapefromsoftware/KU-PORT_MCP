@@ -1,4 +1,4 @@
-"""Ku-Port をブラウザ(Playwright + Edge または Chrome)で操作して、各画面の HTML を取ってくる層。
+"""Ku-Port をブラウザ(Playwright + Edge・Chrome・Chromium)で操作して、各画面の HTML を取ってくる層。
 
 - 解析はしない(kuport/parsers.py の担当)。ここは「目的の画面を表示して HTML を返す」ことだけに責任を持つ。
 - Ku-Port は JSF なので URL 直打ちでの遷移はできない。毎回トップを開き、メニューの文字を頼りに遷移する。
@@ -10,6 +10,8 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import shlex
+import sys
 import time
 import unicodedata
 from pathlib import Path
@@ -24,9 +26,10 @@ ROOT = Path(__file__).resolve().parent.parent
 # 下の設定を .env にも書けるよう先に読む(すでに環境変数にある値は上書きしない)
 load_dotenv(ROOT / ".env")
 
-# 使うブラウザ(Playwright の channel)。KUPORT_BROWSER=chrome で Google Chrome、既定は Edge
-BROWSER_NAMES = {"msedge": "Edge", "chrome": "Chrome"}
-_browser = (os.getenv("KUPORT_BROWSER") or "msedge").strip().lower()
+# 使うブラウザ(Playwright の channel)。KUPORT_BROWSER で選ぶ。
+# 既定は、標準で入っている Edge。Linux では Playwright が用意する Chromium(`playwright install` で入る。ARM でも動く)
+BROWSER_NAMES = {"msedge": "Edge", "chrome": "Chrome", "chromium": "Chromium"}
+_browser = (os.getenv("KUPORT_BROWSER") or ("chromium" if sys.platform.startswith("linux") else "msedge")).strip().lower()
 BROWSER_CHANNEL = "msedge" if _browser == "edge" else _browser
 BROWSER_NAME = BROWSER_NAMES.get(BROWSER_CHANNEL, BROWSER_CHANNEL)
 
@@ -71,23 +74,66 @@ def _ps_quote(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
 
 
-def manual_login_instructions(root: Path = ROOT, profile_dir: Path = PROFILE_DIR) -> str:
-    """手動ログインの案内文。PowerShell にそのまま貼り付けられるコマンドを含める。
+def _command(*args: str, windows: bool) -> str:
+    """このサーバーを動かしている Python で args を実行するコマンド。Playwright が入っている Python でないと動かないので、
+    .venv を使っていてもいなくても正しいものになるよう、今の Python の場所をそのまま使う。"""
+    if windows:
+        return " ".join(["&", _ps_quote(sys.executable), *args])
+    return " ".join([shlex.quote(sys.executable), *args])
 
-    システム側の Python では Playwright が見つからないので、必ずこのプロジェクトの .venv の Python を使わせる。
+
+def manual_login_instructions(root: Path = ROOT, profile_dir: Path = PROFILE_DIR, windows: bool = os.name == "nt") -> str:
+    """手動ログインの案内文。PowerShell(Windows 以外ではシェル)にそのまま貼り付けられるコマンドを含める。
+
     プロファイルは MCP が実際に使っているもの(PROFILE_DIR)を絶対パスで指定する。
     """
-    commands = "\n".join([
-        f"Set-Location -LiteralPath {_ps_quote(str(root))}",
-        f"$env:KUPORT_PROFILE_DIR = {_ps_quote(str(profile_dir))}",
-        f"$env:KUPORT_BROWSER = {_ps_quote(BROWSER_CHANNEL)}",
-        r".\.venv\Scripts\python.exe capture.py",
-    ])
+    run = _command("capture.py", windows=windows)
+    if windows:
+        shell = "PowerShell"
+        commands = "\n".join([
+            f"Set-Location -LiteralPath {_ps_quote(str(root))}",
+            f"$env:KUPORT_PROFILE_DIR = {_ps_quote(str(profile_dir))}",
+            f"$env:KUPORT_BROWSER = {_ps_quote(BROWSER_CHANNEL)}",
+            run,
+        ])
+    else:
+        shell = "デスクトップ画面のあるターミナル"
+        commands = "\n".join([
+            f"cd {shlex.quote(str(root))}",
+            f"export KUPORT_PROFILE_DIR={shlex.quote(str(profile_dir))}",
+            f"export KUPORT_BROWSER={shlex.quote(BROWSER_CHANNEL)}",
+            run,
+        ])
     return (
-        f"手動ログインが必要です。次の4行を PowerShell に貼り付けて実行し、開いた {BROWSER_NAME} でログイン"
+        f"手動ログインが必要です。次の4行を{shell}に貼り付けて実行し、開いた {BROWSER_NAME} でログイン"
         "(ワンタイムパスワード含む)してから、ターミナルで q を入力して Enter を押してください。"
         "その後、もう一度ツールを呼んでください。\n" + commands
     )
+
+
+def launch_problem(error: str, windows: bool = os.name == "nt") -> str | None:
+    """ブラウザの起動エラーが、待っても直らないもの(ブラウザがないなど)なら、その直し方。それ以外は None。"""
+    if re.search(r"Executable doesn't exist|is not found at|missing dependencies", error):
+        # --with-deps は Linux で足りないライブラリも入れる(管理者のパスワードを聞かれることがある)
+        install = _command("-m", "playwright", "install", *([] if windows else ["--with-deps"]), BROWSER_CHANNEL, windows=windows)
+        return (f"{BROWSER_NAME} か、その動作に必要なライブラリが入っていません。次を実行して入れてください"
+                f"(ほかのブラウザを使うなら .env の KUPORT_BROWSER に {' / '.join(BROWSER_NAMES)} のどれかを書く)。\n{install}")
+    if "XServer" in error:
+        return ("画面(デスクトップ)のない環境なので、ブラウザを表示できません。普段は .env の KUPORT_HEADLESS を 1 にしてください。"
+                "手動ログインだけは画面が要ります(README の「画面のない Linux サーバー」)。")
+    return None
+
+
+def fit_name(name: str, limit: int = 200) -> str:
+    """Linux ではファイル名が255バイトまで(日本語は1文字3バイト)なので、拡張子を残して limit バイトに切り詰める。
+    Windows は文字数で数えるので、そのまま返す(連番や .part を足しても収まるよう、limit は小さめにする)。"""
+    if os.name == "nt" or len(name.encode("utf-8")) <= limit:
+        return name
+    stem, dot, suffix = name.rpartition(".")
+    if not stem or len(suffix) > 10:
+        stem, dot, suffix = name, "", ""
+    room = limit - len(f"{dot}{suffix}".encode("utf-8"))
+    return stem.encode("utf-8")[:room].decode("utf-8", "ignore").rstrip() + dot + suffix
 
 
 class Portal:
@@ -118,7 +164,7 @@ class Portal:
         if self._page and not self._page.is_closed():
             return self._page
         if not self.url:
-            raise PortalError("KUPORT-MCP/.env に PORTAL_URL が設定されていません。")
+            raise PortalError(f"{ROOT / '.env'} に PORTAL_URL が設定されていません(.env.example をコピーして作ってください)。")
         if self._pw is None:
             self._pw = await async_playwright().start()
         self._ctx = await self._launch()
@@ -148,6 +194,9 @@ class Portal:
                     timeout=NAV_TIMEOUT_MS,
                 )
             except Exception as e:
+                if problem := launch_problem(str(e)):
+                    RELEASE_REQUEST.unlink(missing_ok=True)
+                    raise PortalError(problem) from e
                 if deadline is None:
                     deadline = loop.time() + TAKEOVER_TIMEOUT_S
                 elif loop.time() >= deadline:
@@ -904,7 +953,7 @@ class Portal:
             async with page.expect_download(timeout=NAV_TIMEOUT_MS) as info:
                 await button.first.click()
             download = await info.value
-            name = re.sub(r'[\\/:*?"<>|]', "_", download.suggested_filename) or f"attachment_{i}"
+            name = fit_name(re.sub(r'[\\/:*?"<>|]', "_", download.suggested_filename)) or f"attachment_{i}"
             path = download_dir / name
             stem, suffix, k = path.stem, path.suffix, 1
             while path.exists():  # 同名ファイルは上書きせず連番を付ける

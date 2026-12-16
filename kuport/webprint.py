@@ -20,6 +20,7 @@ from pathlib import Path
 from playwright.async_api import Page
 
 from .portal import NAV_TIMEOUT_MS, LoginRequired, Portal, PortalError
+from .yoyaku import now_jst
 
 BASE = "https://print.ccs.kogakuin.ac.jp"
 LOGIN = f"{BASE}/Login"
@@ -81,7 +82,7 @@ def check_file(file_path: str) -> Path:
         raise PortalError("ネットワーク上のパス(\\\\サーバー\\共有)は使えません。この PC のフォルダにあるファイルを指定してください。")
     path = Path(raw).expanduser()
     if not path.is_absolute():
-        raise PortalError("file_path はフルパス(例: C:\\Users\\...\\資料.pdf)で指定してください。")
+        raise PortalError("file_path はフルパス(例: C:\\Users\\...\\資料.pdf、Linux なら /home/…/資料.pdf)で指定してください。")
     path = path.resolve()
     if not path.is_file():
         raise PortalError(f"ファイルが見つかりません: {file_path}(この PC 上のファイルのパスを渡してください)")
@@ -278,7 +279,7 @@ class WebPrint:
     async def _send(self, page: Page, path: Path, info: dict, printer_value: str, color: str, duplex: str,
                     paper: str | None, copies: int) -> dict:
             before = {j["job_id"] for j in await self._jobs(page)}
-            started = datetime.now() - timedelta(minutes=2)  # サーバーとの時計のずれを見込む
+            started = now_jst() - timedelta(minutes=2)  # サーバーとの時計のずれを見込む
             await page.goto(UPLOAD, wait_until="domcontentloaded")
             await self.portal._settle(page, 8_000)
             await page.set_input_files("input[type=file][name=FilePath]", str(path))

@@ -1176,7 +1176,7 @@ class Lms:
                 warnings.append(f"前に出したファイル {len(existing)} 個を消して、新しいファイルに置き換えます。")
             elif files and existing:
                 warnings.append(f"前に出したファイル {len(existing)} 個は残したまま、新しいファイルを足します。")
-            if deadline and deadline < datetime.now():
+            if deadline and deadline < now_jst():
                 warnings.append("提出期間の終わりを過ぎています(画面に[提出]ボタンはあります)。")
             if info["status"] not in (None, "未提出", "未参照", "一時保存"):
                 warnings.append(f"状況は「{info['status']}」です。提出すると前の提出内容を訂正(上書き)します(提出後の訂正: {info['correction']})。")

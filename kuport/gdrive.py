@@ -25,7 +25,7 @@ from bs4 import BeautifulSoup
 
 from playwright.async_api import Page
 
-from .portal import NAV_TIMEOUT_MS, LoginRequired, PortalError
+from .portal import NAV_TIMEOUT_MS, LoginRequired, PortalError, fit_name
 
 FILE_RE = re.compile(
     r"(?:drive\.google\.com/(?:u/\d+/)?(?:file/d/|open\?(?:[^#\s]*&)?id=|uc\?(?:[^#\s]*&)?id=)"
@@ -63,7 +63,7 @@ def google_account() -> str:
 
 def safe_name(name: str | None, fallback: str = "download") -> str:
     name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", name or "").strip(" .")
-    return (name or fallback)[:150]
+    return fit_name((name or fallback)[:150])
 
 
 def download_name(disposition: str, fallback: str) -> str:

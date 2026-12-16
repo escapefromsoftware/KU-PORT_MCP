@@ -18,7 +18,7 @@ from dotenv import load_dotenv
 from playwright.sync_api import Page, sync_playwright
 
 # ブラウザの種類(KUPORT_BROWSER)とプロファイル(KUPORT_PROFILE_DIR)は MCP サーバーと同じ決め方にする
-from kuport.portal import BROWSER_CHANNEL, BROWSER_NAME, BROWSER_NAMES, PROFILE_DIR, ROOT
+from kuport.portal import BROWSER_CHANNEL, BROWSER_NAME, BROWSER_NAMES, PROFILE_DIR, ROOT, launch_problem
 
 DUMP_DIR = ROOT / "dumps"
 
@@ -74,16 +74,20 @@ def main() -> None:
 
     DUMP_DIR.mkdir(exist_ok=True)
     with sync_playwright() as p:
-        # 既定は Windows に標準で入っている Edge(Chromium の追加ダウンロードが不要)。KUPORT_BROWSER=chrome で Chrome
         print(f"{BROWSER_NAME} を起動します(プロファイル: {PROFILE_DIR})")
-        context = p.chromium.launch_persistent_context(
-            str(PROFILE_DIR), channel=BROWSER_CHANNEL, headless=False, viewport={"width": 1280, "height": 900}
-        )
+        try:
+            context = p.chromium.launch_persistent_context(
+                str(PROFILE_DIR), channel=BROWSER_CHANNEL, headless=False, viewport={"width": 1280, "height": 900}
+            )
+        except Exception as e:
+            if problem := launch_problem(str(e)):
+                sys.exit(problem)
+            raise
         page = context.pages[0] if context.pages else context.new_page()
         page.goto(url)
 
         print("ブラウザでログインし、保存したい画面を開いてから Enter を押してください。")
-        print("q + Enter で終了します（Cookie は profile/ に保存されます）。")
+        print(f"q + Enter で終了します（Cookie は {PROFILE_DIR} に保存されます）。")
         index = 1
         while True:
             try:
