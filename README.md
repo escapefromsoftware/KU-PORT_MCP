@@ -49,6 +49,9 @@ Ku-Port には API がないため、Playwright で Microsoft Edge（または G
 | `list_lms_materials(course)` | 講義の「授業・教材」。授業（回）ごとの説明文とその中の URL、教材（資料・レポートなど）の一覧と状況。`course` は講義名か `course_id` |
 | `get_lms_material(material_id, course?, download?)` | 教材を開く。資料は、Ku-LMS に置かれたファイルと、Google ドライブ・ドキュメントのリンク先（フォルダなら中のファイル）を大学の Google アカウントで取り出して `<保存先>/<講義名>/<番号 授業回>/` に保存する（ファイルが複数ある資料はさらに資料名のフォルダ）。レポートは提出期間・状況・課題文・回答方法（回答欄 / ファイル）を返す。テスト・アンケートは開かない |
 | `save_lms_link(url, course?, lesson?)` | 授業の説明文や課題文にある Google ドライブ・ドキュメントのリンク先を `<保存先>/<講義名>/<番号 授業回>/` に保存する |
+| `save_day_materials(date?)` | その日の授業（講義の画面の「授業実施日」がその日の回）の資料をまとめて保存する。ログインが必要になるか保存先に書き込めないときは、そこでやめて残りを返す |
+| `search_materials(query, course?, limit?)` | 保存済みの教材（PDF・Word・PowerPoint・Excel・テキスト）の本文を検索する。文字化けや画像だけで検索できないファイルも知らせる |
+| `read_saved_material(file, first_page?, last_page?)` | 保存済みの教材の本文をページ（スライド・シート）ごとに読む |
 | `submit_lms_report(material_id, course?, file_paths?, answer?, comment?, confirm_token?)` | レポートを提出する（2段階）。ファイル（5個・1つ20MB・合計100MBまで）か回答欄の文章を送る |
 
 Ku-LMS も統合認証なので、Ku-Port と同じ ID・パスワード・ブラウザのプロファイルでログインします。
@@ -56,6 +59,16 @@ Ku-LMS も統合認証なので、Ku-Port と同じ ID・パスワード・ブ�
 `get_daily_brief` にも、3日以内に期限が来る Ku-LMS の課題（`lms_due_soon`）が入ります。
 資料の保存先は `.env` の `KULMS_SAVE_DIR` です（省略時は `downloads/lms/`）。Google ドライブ for desktop で同期している大学のドライブのフォルダ（例: `G:\マイドライブ\Ku-LMS`）にすると、保存した資料がそのまま大学のドライブに入ります。
 Google ドライブのリンク先は Ku-Port と同じブラウザのプロファイルで大学の Google アカウント（`@g.kogakuin.jp`）にログインして取り出します。ログインが切れているときは `.env` の `KULMS_GOOGLE_ACCOUNT` に書いたアカウントでログインし直し、書いていなければ Google のアカウント選択画面にある `@g.kogakuin.jp` のアカウントを選びます。Google ドキュメント形式のものは docx / pptx / xlsx に書き出して保存し、同じ名前・大きさのファイルがすでにあれば保存し直しません。`KULMS_MAX_FILE_MB`（既定 300）より大きいファイルと、オーナーがダウンロードを禁止しているファイルは、開くためのショートカット（.url）を置きます。
+
+### 変更の確認・カレンダー
+
+| ツール | 内容 |
+|---|---|
+| `get_changes(areas?, remember?, history_days?)` | 前回この確認をしたときから変わったこと（Ku-LMS の教材・期限・評価、成績、時間割の教室、休講などの新しい掲示）。初回は記録だけする。`history_days` で、過去の確認で見つかった変更を見直せる（60日まで） |
+| `export_calendar(quarter?, year?, include_past?, include_on_demand?, include_deadlines?)` | 授業と Ku-LMS の課題の期限を、カレンダーに取り込める `.ics` ファイルにする。大学の授業日程表の PDF から読んだ実際の授業日だけに入れる（休日・冬休みを除き、振替の日はその曜日の授業にする） |
+
+`get_changes` の記録は `downloads/changes_state.json`、カレンダーは `downloads/calendar/` に保存します。記録には成績も含まれます。
+カレンダーは作った時点の内容です。休講・補講の掲示や定期試験は入らず、後の教室変更・期限変更も反映されません。取り込むときは専用のカレンダーを作ると、作り直すときに消しやすくなります。
 
 ### シャトルバス・学習支援センターの予約
 
@@ -300,6 +313,7 @@ Web 版はクラウド上で動くため、PC の中のこのサーバーには�
 - `.env`・`profile*/`（Cookie）・`dumps/`・`fixtures/`（画面の HTML）・`downloads/`（添付ファイル）は個人情報を含むため git 管理外です。共有しないでください。
 - 自分のブラウザで同時に Ku-Port を使うと、どちらかのセッションが切られることがあります（サーバー側は再ログインして1回やり直します）。
 - `read_bulletin` で開いた掲示はポータル上で既読になります。
+- `get_lms_material`・`save_day_materials` で開いた資料は Ku-LMS 上で「参照済」になることがあります（保存に失敗した場合も）。
 - 学籍情報・健康診断は個人情報です。使う LLM サービスに送られるので、必要なときだけ使ってください（学籍情報の住所・保証人・口座などは既定では返しません）。
 - Web申請・アンケート回答（授業アンケート以外）・安否確認の回答・履修登録・メールの送信はできません（照会だけ）。
 - メールは個人情報です。使う LLM サービスに送られるので、必要なときだけ使ってください。
@@ -317,6 +331,9 @@ Web 版はクラウド上で動くため、PC の中のこのサーバーには�
 - `kuport/evaluation.py` … 授業アンケート（授業評価回答）の一覧・設問・回答
 - `kuport/gdrive.py` … Google ドライブ・ドキュメントの共有リンクからファイルを取り出して保存
 - `kuport/lms.py` … Ku-LMS(study.ns.kogakuin.ac.jp)の課題一覧・お知らせ・講義の教材・資料のダウンロード・レポート提出
+- `kuport/materials.py` … 保存済みの教材の文字の抽出・検索
+- `kuport/changes.py` … 前回の確認から変わったことの記録と比較
+- `kuport/schedule.py` … 授業日程表(PDF)から授業日を読み取り、カレンダー(.ics)を作る
 - `kuport/mail.py` … 学内メール(Active! mail)の一覧・検索・本文(送信なし。読んだ後に未読へ戻す)
 - `kuport/power.py` … 電力使用状況のグラフ画像
 - `kuport/webprint.py` … Webプリント(print.ccs.kogakuin.ac.jp)のログイン・ファイル送信・ジョブ一覧・取り消し

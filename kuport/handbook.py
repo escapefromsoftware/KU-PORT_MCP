@@ -11,6 +11,7 @@ import json
 import re
 import unicodedata
 import urllib.parse
+import uuid
 import urllib.request
 from pathlib import Path
 
@@ -114,12 +115,16 @@ def _extract(pdf: Path) -> list[str]:
     return [page.extract_text() or "" for page in PdfReader(str(pdf)).pages]
 
 
+def pdf_path(item: dict) -> Path:
+    """PDF の保存先。年度が違っても同じファイル名の PDF があるので、URL のパス全体からファイル名を作る。"""
+    path = urllib.parse.urlsplit(item["url"]).path.strip("/")
+    return CACHE_DIR / (re.sub(r"[^\w.-]", "_", path) or "handbook.pdf")
+
+
 async def pages_of(item: dict) -> list[str]:
     """PDF の各ページの文字(保存済みならそれを使う)。"""
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
-    # 年度が違っても同じファイル名の PDF があるので、URL のパス全体からファイル名を作る
-    path = urllib.parse.urlsplit(item["url"]).path.strip("/")
-    pdf = CACHE_DIR / (re.sub(r"[^\w.-]", "_", path) or "handbook.pdf")
+    pdf = pdf_path(item)
     cache = pdf.with_suffix(".json")
     if cache.exists():
         try:
@@ -147,9 +152,14 @@ async def pages_of(item: dict) -> list[str]:
 
 
 def _write_atomic(path: Path, data: bytes) -> None:
-    tmp = path.with_name(path.name + ".tmp")
-    tmp.write_bytes(data)
-    tmp.replace(path)
+    # 複数のクライアントが同時に同じファイルを作ることがあるので、一時ファイルの名前は毎回変える
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        tmp.write_bytes(data)
+        tmp.replace(path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def search_pages(pages: list[str], keyword: str, limit: int = 8, width: int = 160) -> list[dict]:

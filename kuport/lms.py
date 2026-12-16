@@ -760,13 +760,7 @@ class Lms:
         items: list[dict] = []
         open_courses = []
         for info in opened:
-            html, _ = await self._request("POST", "/lms/homeHoml/linkKougi",
-                                          form={"kougiId": info["course_id"], "groupId": ""})
-            page = parse_course_page(html)
-            for lesson in page.get("lessons", []):
-                for mat in lesson.get("materials", []):
-                    if mat.get("material_id"):
-                        self._course_of[mat["material_id"]] = info["course_id"]
+            page = await self._course_page(info)
             found = course_assignments(page, info)
             # 公開中の未完了課題がある間は、期限が過ぎても次回の巡回対象に残す。
             if found:
@@ -785,6 +779,116 @@ class Lms:
             "courses_skipped": len(skipped),
         }
         return items
+
+    async def _course_page(self, info: dict) -> dict:
+        """講義の画面を直接取って解析する(ブラウザの画面は切り替えない)。"""
+        html, _ = await self._request("POST", "/lms/homeHoml/linkKougi",
+                                      form={"kougiId": info["course_id"], "groupId": ""})
+        page = parse_course_page(html)
+        for lesson in page["lessons"]:
+            for mat in lesson["materials"]:
+                if mat.get("material_id"):
+                    self._course_of[mat["material_id"]] = info["course_id"]
+        return page
+
+    async def course_pages(self, day: date) -> list[tuple[dict, dict]]:
+        """day のクォーターの講義と、済んでいない課題がある講義の画面をすべて開いて [(講義, 画面)] を返す。
+        学習支援センターの自習用の講義は除く。講義の days は、授業がある曜日(週2回以上の講義は複数)。"""
+        async def op():
+            try:
+                dates = await handbook.quarter_dates(academic_year(day))
+            except Exception:
+                dates = None
+            courses = await self._fetch_courses()
+            if not any(c.get("course_id") for c in courses):
+                raise PortalError("Ku-LMS の講義一覧が読めませんでした。")
+            # 日程表が読めない・休みの期間で当てはまるクォーターがないときは、すべて開く
+            state = _load_state()  # 課題一覧を集めたときの記録
+            keep = state.get("open_courses") if state.get("year") == academic_year(day) else None
+            opened, _ = pick_courses(courses, (active_quarters(dates, day) if dates else None) or None,
+                                     set(keep) if isinstance(keep, list) else set())
+            return [({**info, "days": {c["day"] for c in courses if c.get("course_id") == info["course_id"]}},
+                     await self._course_page(info)) for info in opened if LEARNING_SUPPORT not in info["name"]]
+        return await self.portal._run(op)
+
+    async def save_day(self, day: date, weekday: str, download_dir: Path, budget_s: float) -> dict:
+        """授業日が day の授業(回)の資料をまとめて保存する。budget_s 秒を過ぎるか、ログインが必要になるか
+        (login_required に案内を入れる)、保存先に書き込めなかったら(save_error)、そこでやめて残りを remaining に入れて返す。
+        開くだけで「参照済」になるので、保存できないと分かった後は資料を開かない。"""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + budget_s
+        stamp = day.strftime("%Y/%m/%d")
+        lessons, undated, remaining = [], [], []
+        stop: dict[str, str] = {}  # 途中でやめる理由
+
+        def stops(e: PortalError) -> bool:
+            """続けても失敗する失敗なら、理由を stop に入れる。"""
+            cause = e.__cause__
+            if isinstance(e, LoginRequired):
+                stop["login_required"] = str(e)
+            elif isinstance(cause, OSError) and not isinstance(cause, (TimeoutError, ConnectionError)):
+                stop["save_error"] = str(e)[:300]  # 容量不足・ドライブが外れたなど(通信の失敗も OSError の仲間なので除く)
+            return bool(stop)
+
+        for info, page in await self.course_pages(day):
+            today = [x for x in page["lessons"] if x["date"] == stamp]
+            if not today and weekday in info["days"]:
+                unseen = [{"material_id": m["material_id"], "lesson": x["title"], "title": m["title"]}
+                          for x in page["lessons"] for m in x["materials"]
+                          if m["kind"] == "資料" and m["openable"] and m["status"] == "未参照"]
+                undated.append({"course": info["name"], "course_id": info["course_id"], "unviewed": unseen[-10:]})
+            for lesson in today:
+                out: dict = {"course": info["name"], "course_id": info["course_id"], "lesson": lesson["title"],
+                             "saved": [], "errors": [], "links": []}
+                out["tasks"] = [{k: m[k] for k in ("kind", "title", "until", "status", "material_id")}
+                                for m in lesson["materials"] if m["kind"] in TASK_KINDS]
+                lessons.append(out)
+                for m in lesson["materials"]:
+                    if m["kind"] != "資料" or not m["openable"]:
+                        continue
+                    left = {"course": info["course_id"], "material_id": m["material_id"], "title": m["title"]}
+                    if stop or loop.time() > deadline:
+                        remaining.append(left)
+                        continue
+                    try:
+                        items = (await self.material(m["material_id"], info["course_id"], download_dir))["items"]
+                    except PortalError as e:
+                        if stops(e):
+                            remaining.append(left)
+                        else:
+                            out["errors"].append(f"{m['title']}: {str(e)[:200]}")
+                        continue
+                    for item in items:
+                        out["saved"] += item.get("saved") or []
+                        out["links"] += item.get("description_urls") or []
+                        if item.get("login_required"):
+                            stop["login_required"] = item["download_error"]
+                        elif item.get("download_error"):
+                            out["errors"].append(f"{item['name']}: {item['download_error'][:200]}")
+                        elif not item.get("saved") and item.get("url"):
+                            out["links"].append(item["url"])
+                    if stop:
+                        remaining.append(left)
+                for url in lesson["urls"]:
+                    if not is_drive_url(url):
+                        out["links"].append(url)
+                        continue
+                    left = {"course": info["course_id"], "url": url, "lesson": lesson["title"]}
+                    if stop or loop.time() > deadline:
+                        remaining.append(left)
+                        continue
+                    try:
+                        files = await self.save_link(url, info["course_id"], download_dir, lesson["title"])
+                    except PortalError as e:
+                        if stops(e):
+                            remaining.append(left)
+                        else:
+                            out["errors"].append(f"{url}: {str(e)[:200]}")
+                        continue
+                    out["saved"] += [f["path"] for f in files["saved"]]
+                    out["errors"] += [f"{f['name']}: {f['error']}" for f in files["errors"]]
+                out["links"] = list(dict.fromkeys(out["links"]))
+        return {**stop, "lessons": lessons, "no_dated_lesson": undated, "remaining": remaining}
 
     def _remember(self, items: list[dict]) -> None:
         for a in items:
@@ -899,16 +1003,7 @@ class Lms:
     async def course_materials(self, course: str) -> dict:
         async def op():
             info = await self._resolve_course(course)
-            html, _ = await self._request(
-                "POST",
-                "/lms/homeHoml/linkKougi",
-                form={"kougiId": info["course_id"], "groupId": ""},
-            )
-            data = parse_course_page(html)
-            for lesson in data.get("lessons", []):
-                for mat in lesson.get("materials", []):
-                    if mat.get("material_id"):
-                        self._course_of[mat["material_id"]] = info["course_id"]
+            data = await self._course_page(info)
             data.update(course_id=info["course_id"], course=info["name"], term=info["term"],
                         slot=f"{info['day']}{info['period'] or ''}", teacher=info["teacher"])
             return data
@@ -989,8 +1084,11 @@ class Lms:
                     if len(data["items"]) > 1:
                         dest = dest / safe_name(data["title"], material_id)
                     drive = Drive(page)
+                    login: LoginRequired | None = None
                     for item in data["items"]:
                         try:
+                            if login and item.get("type") == "link" and is_drive_url(item.get("url")):
+                                raise login  # 同じ理由で失敗するので、待たずに済ませる
                             if item.get("type") in ("file", "reference"):
                                 item["saved"] = [str(await self._download(page, item, dest))]
                             elif item.get("type") == "link" and is_drive_url(item.get("url")):
@@ -1000,6 +1098,10 @@ class Lms:
                                     item["download_error"] = " / ".join(errs)
                         except PortalError as e:  # LoginRequired も含む
                             item["download_error"] = str(e)
+                            if isinstance(e, LoginRequired):
+                                item["login_required"], login = True, e
+                    if login:
+                        await self.portal.close()  # 手動ログイン(capture.py)が同じプロファイルで Edge を開けるように
             return {"material_id": material_id, "kind": MATERIAL_TYPES[kind], **data}
         return await self.portal._run(op)
 

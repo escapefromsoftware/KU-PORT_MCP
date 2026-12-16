@@ -235,6 +235,8 @@ class Drive:
             if kind:
                 try:
                     return await self._doc(kind, file_id, dest_dir, fallback)
+                except LoginRequired:
+                    raise
                 except PortalError:
                     pass
             if re.search(r"権限がオーナーから付与されていません|オーナーと編集者だけ|download this file|ダウンロードできません", text):
