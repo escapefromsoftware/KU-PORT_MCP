@@ -732,6 +732,8 @@ def _datatable_rows(container: Tag) -> list[dict]:
     """PrimeFaces の表(thead の見出し + tbody の行)を「見出し → 値」の行にする。空の見出しは捨てる。"""
     rows = []
     for table in container.select("table"):
+        if table.find("table") is not None:
+            continue  # 表を囲むだけのレイアウト用の表。中の表を別に読むので、ここで読むと同じ行が2回入る
         heads = [_text(th) for th in table.select("thead th")]
         if not heads:
             continue
@@ -746,7 +748,7 @@ def _datatable_rows(container: Tag) -> list[dict]:
 
 
 def parse_simple_list(html: str) -> dict:
-    """授業評価回答(Kmd011)・アンケート回答(Bsc005)・Web申請状況(Wsc002)のような一覧画面。
+    """アンケート回答(Bsc005)・Web申請状況(Wsc002)のような一覧画面。
     データがある状態の画面はまだ見ていないので、表は見出しと値をそのまま返す。"""
     soup = _soup(html)
     form = soup.find(id="funcForm") or soup
