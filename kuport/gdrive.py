@@ -35,6 +35,8 @@ FOLDER_RE = re.compile(r"drive\.google\.com/drive/(?:u/\d+/)?folders/([\w-]{20,}
 DOCS_RE = re.compile(r"docs\.google\.com/(document|presentation|spreadsheets|drawings)/(?:u/\d+/)?d/([\w-]{20,})")
 EXPORT = {"document": "export?format=docx", "presentation": "export/pptx",
           "spreadsheets": "export?format=xlsx", "drawings": "export/png"}
+# Google のログイン画面のメール欄(2026-12 に type が email から text に変わった)
+EMAIL_INPUT = "#identifierId:visible, input[type=email]:visible"
 FOLDER_DEPTH = 2
 FOLDER_MAX_FILES = 100
 # これより大きいファイル(講義動画など)は取り出さず、ショートカットを置く(メモリとドライブの容量を食うため)
@@ -171,8 +173,8 @@ class Drive:
                     chooser = gp.locator(f"[data-identifier='{acct}']" if acct else "[data-identifier$='@g.kogakuin.jp']")
                     if await chooser.count():
                         await chooser.first.click()
-                    elif not typed and acct and await gp.locator("input[type=email]:visible").count():
-                        await gp.locator("input[type=email]:visible").fill(acct)
+                    elif not typed and acct and await gp.locator(EMAIL_INPUT).count():
+                        await gp.locator(EMAIL_INPUT).first.fill(acct)
                         await gp.keyboard.press("Enter")
                         typed = True
                     elif await gp.locator("input[type=password]:visible").count():
