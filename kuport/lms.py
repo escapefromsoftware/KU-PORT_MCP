@@ -994,25 +994,51 @@ class Lms:
         if "homeHoml" not in page.url:
             await self._goto(page, "/lms/homeHoml/")
         html = await self._eval_nav(page, "openInfrInfl('00')", "/lms/infrInfl/", "a[onclick*='clickTitle']")
-        if limit != 10:
-            # 表示件数を変えてページを読み直す(画面の「n件表示」と同じフォームを送る)
-            html = await self._eval_nav(page, f"""(() => {{
-                const f = document.getElementById('list_form_pager');
-                f.querySelector("[name='limit']").value = '{limit}';
-                f.querySelector("[name='page']").value = '1';
-                f.submit();
-            }})()""", "/lms/infrInfl/", "a[onclick*='clickTitle']")
+        size = next((n for n in NOTICE_LIMITS if n >= limit), NOTICE_LIMITS[-1])
+        shown = await page.evaluate("document.querySelectorAll(\"a[onclick*='clickTitle']\").length")
+        total = parse_notice_list(html)["total"]
+        if shown < min(size, total):
+            # 画面の「n件表示」を選ぶのと同じ操作(pager.js が #list_form_pager を updateLimit に送り、一覧を描き直す)
+            await page.evaluate("""(size) => {
+                const sel = document.querySelector('select.limitlist');
+                sel.value = String(size);
+                sel.dispatchEvent(new Event('change', {bubbles: true}));
+                if (window.jQuery) window.jQuery(sel).trigger('change');
+            }""", size)
+            try:
+                await page.wait_for_function(
+                    "(n) => document.querySelectorAll(\"a[onclick*='clickTitle']\").length >= n",
+                    arg=min(size, total), timeout=15_000)
+            except Exception:
+                pass
+            html = await self.portal._content(page)
         return page, html
 
     async def notices(self, limit: int = 20) -> dict:
         size = next((n for n in NOTICE_LIMITS if n >= limit), NOTICE_LIMITS[-1])
+        # 画面の #list_form_pager と同じ項目。infrInal/index は limit を見ず、利用者が保存した表示件数(初期値 10)で返す。
+        # 件数を変えるのは pager.js と同じ infrInal/updateLimit(変えた件数はそのセッションの以後の index にも残る)
+        form = {"sortKey": "-6", "page": "1", "limit": str(size), "infType": "00", "readFlg": "1",
+                "allTransitionFlg": "", "infId": ""}
 
         async def op():
-            form = {"infType": "00", "limit": str(size), "page": "1", "sortKey": "-6", "readFlg": "1"}
-            _, html = await self._request_pair(("POST", "/lms/infrInfl/", form), ("POST", "/lms/infrInal/index", form))
-            data = parse_notice_list(html)
-            data["items"] = data["items"][:limit]
-            return data
+            for attempt in range(2):
+                _, html = await self._request_pair(("POST", "/lms/infrInfl/", form),
+                                                   ("POST", "/lms/infrInal/index", form))
+                data = parse_notice_list(html)
+                if len(data["items"]) < min(limit, data["total"]):
+                    try:
+                        html, _ = await self._request("POST", "/lms/infrInal/updateLimit", form, relogin=False)
+                    except LoginRequired:
+                        raise
+                    except PortalError:
+                        if attempt == 0 and self._cached_sid() is None:
+                            continue  # セッション切れ。新しいセッションで infrInfl/ から組み直す
+                        raise
+                    data = parse_notice_list(html)
+                data["items"] = data["items"][:limit]
+                return data
+            raise PortalError("Ku-LMS のセッションが続けて切れたため、お知らせ一覧を読み取れませんでした。")
         return await self.portal._run(op)
 
     async def notice_detail(self, notice_id: str) -> dict:

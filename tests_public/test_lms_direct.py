@@ -187,6 +187,84 @@ class NoticeAndLinkTest(unittest.IsolatedAsyncioTestCase):
         lm._open_course.assert_not_awaited()
 
 
+def notice_list_html(count: int, total: int) -> str:
+    rows = "".join(
+        f"<tr><td>一般</td><td><a onclick=\"clickTitle('INF{i:012d}')\">お知らせ{i}</a></td>"
+        f"<td>送信者</td><td>2026/12/01</td><td>-</td><td></td></tr>" for i in range(count))
+    return (f"<div>1 - {count} / {total}件中</div><table><tr><th>カテゴリ</th><th>タイトル</th></tr>"
+            f"{rows}</table>")
+
+
+class NoticeListTest(unittest.IsolatedAsyncioTestCase):
+    """infrInal/index は保存済みの表示件数(既定 10)で返すので、足りなければ updateLimit で件数を変える。"""
+
+    def make(self, index_count: int, total: int, update=None):
+        lm = Lms(FakePortal())
+        lm._request_pair = AsyncMock(return_value=("", notice_list_html(index_count, total)))
+
+        async def request(method, path, form=None, **kwargs):
+            assert path == "/lms/infrInal/updateLimit"
+            return notice_list_html(min(int(form["limit"]), total), total), path
+        lm._request = AsyncMock(side_effect=update or request)
+        return lm
+
+    def assert_pair(self, lm):
+        first, second = lm._request_pair.await_args.args
+        self.assertEqual((first[:2], second[:2]), (("POST", "/lms/infrInfl/"), ("POST", "/lms/infrInal/index")))
+
+    async def test_enough_items_from_index_skips_update_limit(self):
+        lm = self.make(100, 102)
+        data = await lm.notices(limit=20)
+        self.assertEqual((len(data["items"]), data["total"]), (20, 102))
+        lm._request.assert_not_awaited()
+        self.assert_pair(lm)
+
+    async def test_update_limit_when_index_returns_saved_ten(self):
+        lm = self.make(10, 102)
+        data = await lm.notices(limit=100)
+        self.assertEqual((len(data["items"]), data["total"]), (100, 102))
+        method, path, form = lm._request.await_args.args
+        self.assertEqual((method, path), ("POST", "/lms/infrInal/updateLimit"))
+        self.assertEqual(form, {"sortKey": "-6", "page": "1", "limit": "100", "infType": "00", "readFlg": "1",
+                                "allTransitionFlg": "", "infId": ""})
+        self.assertFalse(lm._request.await_args.kwargs["relogin"])
+
+    async def test_limit_rounds_up_to_page_size_and_slices(self):
+        lm = self.make(10, 102)
+        data = await lm.notices(limit=15)
+        self.assertEqual(len(data["items"]), 15)
+        self.assertEqual(lm._request.await_args.args[2]["limit"], "20")
+
+    async def test_total_below_limit_skips_update_limit(self):
+        lm = self.make(5, 5)
+        data = await lm.notices(limit=100)
+        self.assertEqual((len(data["items"]), data["total"]), (5, 5))
+        lm._request.assert_not_awaited()
+
+    async def test_session_expiry_during_update_limit_restarts_from_list(self):
+        calls = []
+
+        async def update(method, path, form=None, **kwargs):
+            calls.append(path)
+            if len(calls) == 1:
+                lm._sid_cache = None  # _request はセッション切れのとき SID を忘れて PortalError にする
+                raise PortalError("Ku-LMS の画面を開けませんでした(HTTP 200, .../lginLgir/)。")
+            return notice_list_html(100, 102), path
+        lm = self.make(10, 102, update=update)
+        lm._sid_cache = ("SID1", 1.0)
+        data = await lm.notices(limit=100)
+        self.assertEqual(len(data["items"]), 100)
+        self.assertEqual(lm._request_pair.await_count, 2)  # infrInfl/ + index からやり直した
+        self.assertEqual(calls, ["/lms/infrInal/updateLimit"] * 2)
+
+    async def test_update_limit_error_with_live_session_is_raised(self):
+        lm = self.make(10, 102, update=AsyncMock(side_effect=PortalError("HTTP 500")))
+        lm._sid_cache = ("SID1", 1.0)
+        with self.assertRaises(PortalError):
+            await lm.notices(limit=100)
+        self.assertEqual(lm._request_pair.await_count, 1)
+
+
 class AssignmentsCacheTest(unittest.IsolatedAsyncioTestCase):
     def make_lms(self):
         lm = Lms(FakePortal())
