@@ -171,8 +171,13 @@ class Drive:
                 if "accounts.google.com" in gp.url:
                     # 未設定なら、アカウントの選択画面にある大学のアカウント(@g.kogakuin.jp)を選ぶ
                     chooser = gp.locator(f"[data-identifier='{acct}']" if acct else "[data-identifier$='@g.kogakuin.jp']")
+                    nxt = gp.locator("#identifierNext button:visible, #identifierNext:visible")
                     if await chooser.count():
                         await chooser.first.click()
+                    elif "confirmidentifier" in gp.url and await nxt.count():
+                        # 「本人確認」: アカウント名が入った状態で[次へ]を押すと統合認証に転送される
+                        await nxt.first.click()
+                        await asyncio.sleep(2)
                     elif not typed and acct and await gp.locator(EMAIL_INPUT).count():
                         await gp.locator(EMAIL_INPUT).first.fill(acct)
                         await gp.keyboard.press("Enter")

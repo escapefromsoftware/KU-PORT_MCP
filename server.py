@@ -742,9 +742,8 @@ async def get_course_evaluations() -> dict[str, Any]:
     surveys: 結果が公開されているアンケート(学期)ごとの公開期間・回答期間と、授業ごとの回答者数。
     授業ごとの集計は get_course_evaluation_result に、courses の code と、その surveys の survey を渡す。
     """
-    pending = await evaluation.pending()
-    results = parsers.parse_eval_results(await portal.course_eval_results())
-    return {"pending": pending, **results}
+    pending_html, results_html = await portal.course_evals()
+    return {"pending": evalmod.parse_pending(pending_html), **parsers.parse_eval_results(results_html)}
 
 
 @mcp.tool(annotations=READ_ONLY)

@@ -480,8 +480,11 @@ class Portal:
         page = await self._goto_top(for_menu=True)
         if await self._has_screen(page, code):
             # すでに同じ画面にいると、押したメニューの遷移が終わる前でも [code] が見つかって成功に見え、
-            # 前の検索条件(年度・キーワードなど)のままの古い画面を読んでしまう。トップを開き直してから押す
-            page = await self._goto_top(for_menu=True, force=True)
+            # 前の検索条件(年度・キーワードなど)のままの古い画面を読んでしまう。ヘッダーのロゴでトップに戻ってから押す
+            # (ポータルの読み込み直しより速い)。戻っても同じ画面のままなら、トップを開き直す
+            page = await self._goto_top()
+            if await self._has_screen(page, code):
+                page = await self._goto_top(for_menu=True, force=True)
         # サブメニューは非表示なので、クリックイベントを直接送る(onclick → フォーム送信で遷移)。
         # すでに Ku-Port にいるときはそのままメニューを押し、失敗したらトップを開き直してやり直す
         for attempt in range(3):
@@ -686,10 +689,11 @@ class Portal:
             return await self._submit(page, "funcForm:search")
         return await self._run(op)
 
-    async def _grades_step(self, code: str) -> Page:
+    async def _grades_step(self, code: str, page: Page | None = None) -> Page:
         """成績メニュー(ウィザード形式: はじめに → 授業評価回答 → 授業評価結果照会 → 成績照会)を、
-        画面 code が出るまで右上の「＞」で進める。"""
-        page = await self._open_menu("成績メニュー", "Pkx005")
+        画面 code が出るまで右上の「＞」で進める。page を渡すと、メニューを開き直さずにその画面から進める。"""
+        if page is None:
+            page = await self._open_menu("成績メニュー", "Pkx005")
         for _ in range(6):
             html = await self._content(page)
             if f"[{code}]" in html:
@@ -743,6 +747,14 @@ class Portal:
         """授業評価結果照会(Kmd012)の一覧。"""
         async def op():
             return await self._content(await self._grades_step("Kmd012"))
+        return await self._run(op)
+
+    async def course_evals(self) -> tuple[str, str]:
+        """授業評価回答(Kmd011)と授業評価結果照会(Kmd012)の HTML。成績メニューを1回たどって両方を読む。"""
+        async def op():
+            page = await self._grades_step("Kmd011")
+            pending = await self._content(page)
+            return pending, await self._content(await self._grades_step("Kmd012", page))
         return await self._run(op)
 
     async def course_eval_detail(self, course_code: str, survey: str | None = None) -> tuple[str, list[dict]]:

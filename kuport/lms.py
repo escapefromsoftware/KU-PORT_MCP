@@ -22,9 +22,13 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+import html as html_lib
 import json
 import mimetypes
 import re
+import time
+import urllib.parse
 from datetime import date, datetime, timedelta
 from pathlib import Path
 import os
@@ -49,6 +53,7 @@ NOTICE_LIMITS = (10, 20, 50, 100, 300, 1000)
 # 教材種別のコード(kyozaiTitleLink の2番目の引数)
 MATERIAL_TYPES = {"01": "資料", "02": "レポート", "03": "テスト", "04": "アンケート"}
 OPENABLE_TYPES = ("01", "02")  # テスト・アンケートは開くと実施が始まることがあるので開かない
+MATERIAL_FORMS = {"01": "srcl_form", "02": "rptc_form"}  # 教材の画面にあるはずのフォーム(直接開けたかの目印)
 URL_RE = re.compile(r"https?://[^\s<>\"'（）()「」『』、，。]+")
 REPORT_FILE_MAX = 20 * 1024 * 1024  # 提出ファイル1つあたり(画面の表示「20MBまで」)
 REPORT_TOTAL_MAX = 100 * 1024 * 1024  # 合計(画面の表示「合計で100MBまで」)
@@ -62,6 +67,16 @@ TERM_QUARTERS = {"1Q": {1}, "2Q": {2}, "3Q": {3}, "4Q": {4}, "前期": {1, 2}, "
 QUARTER_LEAD = timedelta(days=14)  # 授業開始の2週間前から、そのクォーターの講義も開く
 FULL_SCAN_EVERY = timedelta(days=7)  # これより前にすべての講義を開いたきりなら、もう一度すべて開く
 STATE_PATH = ROOT / "downloads" / "lms_assignments_state.json"
+ASSIGNMENTS_CACHE_SECONDS = 60  # 課題一覧を続けて呼ばれたときに使い回す秒数(KULMS_ASSIGNMENTS_CACHE_SECONDS で変更)
+_monotonic = time.monotonic  # 控えの経過時間を測る時計(テストで差し替える)
+
+
+def assignments_cache_seconds() -> float:
+    raw = os.getenv("KULMS_ASSIGNMENTS_CACHE_SECONDS", "").strip()
+    try:
+        return max(0.0, float(raw)) if raw else ASSIGNMENTS_CACHE_SECONDS
+    except ValueError:
+        return ASSIGNMENTS_CACHE_SECONDS
 
 
 def save_root() -> Path:
@@ -498,6 +513,68 @@ def parse_report(html: str) -> dict:
     }
 
 
+_SUBJECT_RE = re.compile(r"var\s+subjectCon\s*=\s*'((?:[^'\\]|\\.)*)'\s*;")
+
+
+def report_page_from_raw(html: str) -> str | None:
+    """直接 HTTP で取ったレポートの画面に、ブラウザなら読み込み後のスクリプトがする書き換えを当てる:
+    課題文(スクリプトの subjectCon)を HTMLEditor_subject に入れ、スクリプトが隠す回答欄(text_input/file_input)を
+    display:none にする。課題文のスクリプトが見つからない形の画面なら None(ブラウザで開く)。"""
+    m = _SUBJECT_RE.search(html)
+    if not m:
+        return None
+    task = re.sub(r"\\(.)", r"\1", m.group(1))  # JavaScript の文字列のエスケープを戻す
+    if re.search(r"%[0-9A-Fa-f]{2}", task):
+        task = urllib.parse.unquote(task)  # 画面の decodeURIComponent
+    task = html_lib.unescape(task)  # 画面の $(input).html(...).text() で実体参照が戻る
+    soup = _soup(html)
+    box = soup.find(id="HTMLEditor_subject")
+    if box is None:
+        return None
+    box.clear()
+    box.append(BeautifulSoup(task, "html.parser"))
+    for box_id in ("text_input", "file_input"):
+        hide = re.compile(rf'^\s*\$\("#{box_id}"\)\.css\("display",\s*"none"\);', re.M)
+        node = soup.find(id=box_id)
+        if node is not None and hide.search(html):
+            node["style"] = "display:none;" + (node.get("style") or "")
+    return str(soup)
+
+
+def form_fields(html: str, form_id: str) -> dict[str, str]:
+    """フォーム form_id の送信内容(ブラウザの FormData と同じく、名前のある入力欄の値。チェックされていない
+    チェックボックス・ラジオボタンとファイル・ボタンは入れない)。フォームがなければ PortalError。"""
+    form = _soup(html).find("form", id=form_id)
+    if form is None:
+        raise PortalError(f"Ku-LMS の画面にフォーム {form_id} がありませんでした(画面が変わった可能性があります)。")
+    fields: dict[str, str] = {}
+    for el in form.find_all(["input", "select", "textarea"]):
+        name = el.get("name")
+        if not name or el.has_attr("disabled"):
+            continue
+        if el.name == "input":
+            kind = (el.get("type") or "text").lower()
+            if kind in ("file", "submit", "button", "image", "reset") or \
+                    (kind in ("checkbox", "radio") and not el.has_attr("checked")):
+                continue
+            fields[name] = el.get("value", "on" if kind in ("checkbox", "radio") else "")
+        elif el.name == "select":
+            opt = el.find("option", selected=True) or el.find("option")
+            fields[name] = (opt.get("value", opt.get_text()) if opt else "")
+        else:
+            fields[name] = el.get_text()
+    return fields
+
+
+class _NotOpenable(PortalError):
+    """テスト・アンケートなど、このツールでは開かない種類の教材。"""
+
+
+def _not_openable(material_id: str, kind: str) -> PortalError:
+    return _NotOpenable(f"{material_id} は{MATERIAL_TYPES.get(kind, 'テスト・アンケートなど')}です。開くと実施が始まることがあるので、"
+                        "このツールでは開きません。Ku-LMS の画面で利用者が開いてください。")
+
+
 def check_upload(file_path: str) -> Path:
     raw = (file_path or "").strip().strip('"')
     if raw.startswith(("\\\\", "//")):
@@ -528,6 +605,8 @@ class Lms:
         # (講義一覧, ブラウザ起動時刻)。講義 ID の解決に使い回す(courses() 自体は毎回最新を取る)
         self._courses_cache: tuple[list[dict], float] | None = None
         self.assignments_info: dict = {}  # 最後の assignments() をどう集めたか
+        # (課題一覧, assignments_info, ブラウザ起動時刻, 取った時刻)。続けて条件を変えて呼ばれたとき用の短い間の控え
+        self._assignments_cache: tuple[list[dict], dict, float, float] | None = None
 
     def _cached_sid(self) -> str | None:
         if self._sid_cache and self._sid_cache[1] == self.portal._started_at:
@@ -662,7 +741,22 @@ class Lms:
 
     async def assignments(self, full_check: bool = False) -> list[dict]:
         """済んでいない課題。講義の画面を順に開いて集める(full_check=True なら「課題一覧」画面を読む)。
-        どう集めたかは self.assignments_info に残す。"""
+        どう集めたかは self.assignments_info に残す。
+        直前(既定 60 秒以内、KULMS_ASSIGNMENTS_CACHE_SECONDS で変更。0 で使わない)に取った一覧があれば、それを返す
+        (full_check=True のときは使わない。レポートを提出したら捨てる)。"""
+        ttl = assignments_cache_seconds()
+        cached = self._assignments_cache
+        if not full_check and ttl > 0 and cached and cached[2] == self.portal._started_at:
+            age = _monotonic() - cached[3]
+            if 0 <= age < ttl:
+                self.assignments_info = {**cached[1], "cached": True, "cache_age_s": round(age, 1)}
+                return copy.deepcopy(cached[0])
+        items = await self._assignments_fresh(full_check)
+        self._assignments_cache = (copy.deepcopy(items), dict(self.assignments_info),
+                                   self.portal._started_at, _monotonic())
+        return items
+
+    async def _assignments_fresh(self, full_check: bool) -> list[dict]:
         async def op():
             if not full_check:
                 try:
@@ -900,25 +994,51 @@ class Lms:
         if "homeHoml" not in page.url:
             await self._goto(page, "/lms/homeHoml/")
         html = await self._eval_nav(page, "openInfrInfl('00')", "/lms/infrInfl/", "a[onclick*='clickTitle']")
-        if limit != 10:
-            # 表示件数を変えてページを読み直す(画面の「n件表示」と同じフォームを送る)
-            html = await self._eval_nav(page, f"""(() => {{
-                const f = document.getElementById('list_form_pager');
-                f.querySelector("[name='limit']").value = '{limit}';
-                f.querySelector("[name='page']").value = '1';
-                f.submit();
-            }})()""", "/lms/infrInfl/", "a[onclick*='clickTitle']")
+        size = next((n for n in NOTICE_LIMITS if n >= limit), NOTICE_LIMITS[-1])
+        shown = await page.evaluate("document.querySelectorAll(\"a[onclick*='clickTitle']\").length")
+        total = parse_notice_list(html)["total"]
+        if shown < min(size, total):
+            # 画面の「n件表示」を選ぶのと同じ操作(pager.js が #list_form_pager を updateLimit に送り、一覧を描き直す)
+            await page.evaluate("""(size) => {
+                const sel = document.querySelector('select.limitlist');
+                sel.value = String(size);
+                sel.dispatchEvent(new Event('change', {bubbles: true}));
+                if (window.jQuery) window.jQuery(sel).trigger('change');
+            }""", size)
+            try:
+                await page.wait_for_function(
+                    "(n) => document.querySelectorAll(\"a[onclick*='clickTitle']\").length >= n",
+                    arg=min(size, total), timeout=15_000)
+            except Exception:
+                pass
+            html = await self.portal._content(page)
         return page, html
 
     async def notices(self, limit: int = 20) -> dict:
         size = next((n for n in NOTICE_LIMITS if n >= limit), NOTICE_LIMITS[-1])
+        # 画面の #list_form_pager と同じ項目。infrInal/index は limit を見ず、利用者が保存した表示件数(初期値 10)で返す。
+        # 件数を変えるのは pager.js と同じ infrInal/updateLimit(変えた件数はそのセッションの以後の index にも残る)
+        form = {"sortKey": "-6", "page": "1", "limit": str(size), "infType": "00", "readFlg": "1",
+                "allTransitionFlg": "", "infId": ""}
 
         async def op():
-            form = {"infType": "00", "limit": str(size), "page": "1", "sortKey": "-6", "readFlg": "1"}
-            _, html = await self._request_pair(("POST", "/lms/infrInfl/", form), ("POST", "/lms/infrInal/index", form))
-            data = parse_notice_list(html)
-            data["items"] = data["items"][:limit]
-            return data
+            for attempt in range(2):
+                _, html = await self._request_pair(("POST", "/lms/infrInfl/", form),
+                                                   ("POST", "/lms/infrInal/index", form))
+                data = parse_notice_list(html)
+                if len(data["items"]) < min(limit, data["total"]):
+                    try:
+                        html, _ = await self._request("POST", "/lms/infrInal/updateLimit", form, relogin=False)
+                    except LoginRequired:
+                        raise
+                    except PortalError:
+                        if attempt == 0 and self._cached_sid() is None:
+                            continue  # セッション切れ。新しいセッションで infrInfl/ から組み直す
+                        raise
+                    data = parse_notice_list(html)
+                data["items"] = data["items"][:limit]
+                return data
+            raise PortalError("Ku-LMS のセッションが続けて切れたため、お知らせ一覧を読み取れませんでした。")
         return await self.portal._run(op)
 
     async def notice_detail(self, notice_id: str) -> dict:
@@ -926,9 +1046,21 @@ class Lms:
             raise PortalError("notice_id はお知らせ一覧の notice_id(例: INF0000010270502)を指定してください。")
 
         async def op():
-            page, _ = await self._notice_list_page(10)
-            html = await self._eval_nav(page, f"clickTitle('{notice_id}')", "/lms/infrInfr/")
-            detail = parse_notice_detail(html)
+            # 画面の clickTitle と同じく、一覧のフォーム(list_form)に infId を入れて送る。一覧を先に開いて
+            # サーバー側の一覧の状態を作ってから送る。読めない形の画面ならブラウザで開く
+            form = {"sortKey": "-6", "page": "1", "limit": "10", "infType": "00", "readFlg": "1"}
+            try:
+                _, html = await self._request_pair(
+                    ("POST", "/lms/infrInfl/", form),
+                    ("POST", "/lms/infrInfr/index", {**form, "allTransitionFlg": notice_id, "infId": notice_id}),
+                )
+                detail = parse_notice_detail(html)
+            except LoginRequired:
+                raise
+            except PortalError:
+                page, _ = await self._notice_list_page(10)
+                html = await self._eval_nav(page, f"clickTitle('{notice_id}')", "/lms/infrInfr/")
+                detail = parse_notice_detail(html)
             detail["notice_id"] = notice_id
             return detail
         return await self.portal._run(op)
@@ -1009,14 +1141,71 @@ class Lms:
             return data
         return await self.portal._run(op)
 
-    async def _open_material(self, material_id: str, course: str | None) -> tuple[Page, str, str]:
-        """教材を開く。course があれば講義の画面から、なければ課題一覧(未済のレポートなど)から開く。"""
+    async def _material_http(self, info: dict, material_id: str, pattern: str) -> tuple[str, str] | None:
+        """講義の画面と教材の画面を、ブラウザを動かさずに直接 HTTP で取る(画面の kyozaiTitleLink と同じフォームを送る)。
+        教材がこの講義にあれば (教材の画面の HTML, 種類)、なければ None。開かない種類なら PortalError。"""
+        course_form = {"kougiId": info["course_id"], "groupId": ""}
+        for attempt in range(2):
+            chtml, _ = await self._request("POST", "/lms/homeHoml/linkKougi", form=course_form)
+            m = re.search(pattern, chtml)
+            if not m:
+                return None
+            self._course_html = chtml
+            self._course_of[material_id] = info["course_id"]
+            kind = m.group(1)
+            if kind not in OPENABLE_TYPES:
+                raise _not_openable(material_id, kind)
+            try:
+                html, _ = await self._request("POST", "/lms/corsColl/linkKyozaiTitle", relogin=False, form={
+                    "jyugyoHiddenId": "", "kyozaiId": material_id, "kyozaiSyCdHidden": kind,
+                    "teijiKikanGaiHyojiData": "", "pankuzuHantei": "",
+                })
+            except PortalError:
+                if attempt == 0 and self._cached_sid() is None:
+                    continue  # 途中でセッションが切れた。講義の画面からやり直す
+                raise
+            marker = MATERIAL_FORMS.get(kind)
+            if marker and f'id="{marker}"' not in html:
+                raise PortalError("Ku-LMS の教材の画面を直接読めませんでした。")
+            if kind == "02":
+                html = report_page_from_raw(html)
+                if html is None:
+                    raise PortalError("Ku-LMS のレポートの画面の課題文を直接読めませんでした。")
+            return html, kind
+        raise PortalError("Ku-LMS のセッションが続けて切れたため、教材を開けませんでした。")
+
+    async def _open_material(self, material_id: str, course: str | None,
+                             browser: bool = False) -> tuple[Page | None, str, str]:
+        """教材を開く。course があれば講義の画面から、なければ課題一覧(未済のレポートなど)から開く。
+        講義が分かれば、まずブラウザを動かさずに直接 HTTP で開く(このとき返す Page は None)。
+        browser=True(レポートの提出)か、直接開けない画面なら、ブラウザで画面をたどって開く。"""
         if not re.fullmatch(r"[A-Z]{3}\d{10,}", material_id or ""):
             raise PortalError("material_id は list_lms_materials / list_lms_assignments の material_id(例: SRY0000002550556)を指定してください。")
         self._course_html = None
         pattern = rf"kyozaiTitleLink\(\s*'{material_id}'\s*,\s*'(\d+)'"
         m = None
         known = course or self._course_of.get(material_id)
+        if known and not browser:
+            try:
+                info = await self._resolve_course(known)
+            except PortalError:
+                if course:
+                    raise
+                info = None  # 覚えていた講義名で決まらなければ(同じ名前の講義が複数あるなど)、課題一覧から開く
+            if info is not None:
+                try:
+                    found = await self._material_http(info, material_id, pattern)
+                except (LoginRequired, _NotOpenable):
+                    raise
+                except PortalError:
+                    found = False  # 直接は読めなかった。下でブラウザで開く
+                if found:
+                    return None, found[0], found[1]
+                if found is None:
+                    if course:
+                        raise PortalError(f"{material_id} はこの講義の教材にないか、公開が終わっていて開けません。")
+                    known = None  # 覚えていた講義にはなかった。課題一覧から開く
+                self._course_html = None
         if known:
             try:
                 page, src, info = await self._open_course(known)
@@ -1041,15 +1230,13 @@ class Lms:
             raise PortalError(f"{material_id} は{where}にないか、公開が終わっていて開けません。{hint}")
         kind = m.group(1)
         if kind not in OPENABLE_TYPES:
-            raise PortalError(f"{material_id} は{MATERIAL_TYPES.get(kind, 'テスト・アンケートなど')}です。開くと実施が始まることがあるので、"
-                              "このツールでは開きません。Ku-LMS の画面で利用者が開いてください。")
+            raise _not_openable(material_id, kind)
         html = await self._eval_nav(page, f"kyozaiTitleLink('{material_id}','{kind}')", "yozaiTitle")
         return page, html, kind
 
-    async def _download(self, page: Page, item: dict, dest_dir: Path) -> Path:
+    async def _download(self, html: str, item: dict, dest_dir: Path, sid: str | None) -> Path:
         """Ku-LMS に置かれた資料ファイルを、資料の画面のフォーム(srcl_form)と同じ内容で取り出して保存する。"""
-        fields = await page.evaluate(
-            "() => Object.fromEntries(new FormData(document.getElementById('srcl_form')))")
+        fields = form_fields(html, "srcl_form")
         fields["fileId"] = item["file_id"]
         if item.get("syosai_id"):
             fields["syosaiId"] = item["syosai_id"]
@@ -1057,8 +1244,11 @@ class Lms:
             action = "downloadFile"
         else:
             action = "downloadOffice" if item.get("office") else "downloadImage"
-        resp = await page.request.post(f"{BASE}/lms/srcsSrcl/{action};SID={self._sid(page)}", form=fields,
-                                       timeout=NAV_TIMEOUT_MS * 4)
+        if not sid:
+            raise PortalError("Ku-LMS のセッションが切れたため、ファイルを取り出せませんでした。もう一度開いてください。")
+        page = await self.portal._start()
+        resp = await page.context.request.post(f"{BASE}/lms/srcsSrcl/{action};SID={sid}", form=fields,
+                                               timeout=NAV_TIMEOUT_MS * 4)
         ctype = resp.headers.get("content-type", "")
         if not resp.ok or ctype.startswith("text/html"):
             raise PortalError(f"「{item['name']}」をダウンロードできませんでした(HTTP {resp.status}, {ctype or '種類不明'})。")
@@ -1083,14 +1273,16 @@ class Lms:
                         dest = dest / lesson
                     if len(data["items"]) > 1:
                         dest = dest / safe_name(data["title"], material_id)
-                    drive = Drive(page)
+                    # 直接 HTTP で開いたときはブラウザの画面がないので、今のセッション ID でファイルを取り出す
+                    sid = self._sid(page) if page is not None else self._cached_sid()
+                    drive = Drive(page or await self.portal._start())
                     login: LoginRequired | None = None
                     for item in data["items"]:
                         try:
                             if login and item.get("type") == "link" and is_drive_url(item.get("url")):
                                 raise login  # 同じ理由で失敗するので、待たずに済ませる
                             if item.get("type") in ("file", "reference"):
-                                item["saved"] = [str(await self._download(page, item, dest))]
+                                item["saved"] = [str(await self._download(html, item, dest, sid))]
                             elif item.get("type") == "link" and is_drive_url(item.get("url")):
                                 files = await drive.save(item["url"], dest, item["name"])
                                 item["saved"] = [f["path"] for f in files if "path" in f]
@@ -1114,7 +1306,9 @@ class Lms:
         async def op():
             name, sub = course or "その他", None
             if course and lesson:
-                _, chtml, info = await self._open_course(course)
+                info = await self._resolve_course(course)
+                chtml, _ = await self._request("POST", "/lms/homeHoml/linkKougi",
+                                               form={"kougiId": info["course_id"], "groupId": ""})
                 name = info["name"]
                 sub = lesson_folder(chtml, lesson=lesson)
                 if sub is None:
@@ -1137,7 +1331,8 @@ class Lms:
         ファイルを付けて出し直すときは、前に出したファイルを画面の[クリア]と同じ方法で消してから送る
         (Ku-LMS は前のファイルを残したまま新しいファイルを足すため)。keep_existing_files=True なら残す。"""
         async def op():
-            page, html, kind = await self._open_material(material_id, course)
+            # 確かめるだけなら直接 HTTP で読む。実際に送るときは、これまでどおりブラウザで画面をたどる
+            page, html, kind = await self._open_material(material_id, course, browser=commit)
             if kind != "02":
                 raise PortalError(f"{material_id} はレポートではありません。")
             info = parse_report(html)
@@ -1237,5 +1432,10 @@ class Lms:
                 result["status_after"] = None
                 result["status_check"] = f"提出後の状況を確かめられませんでした: {str(e)[:120]}"
             return result
-        return await (self.portal._run_once(op) if commit else self.portal._run(op))
+        if not commit:
+            return await self.portal._run(op)
+        try:
+            return await self.portal._run_once(op)
+        finally:
+            self._assignments_cache = None  # 送ったら(失敗しても)課題の状況が変わり得るので、控えを捨てる
 
