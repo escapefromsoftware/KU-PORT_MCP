@@ -73,12 +73,20 @@ class OpenMenuTests(unittest.IsolatedAsyncioTestCase):
         portal._wait_screen = AsyncMock(return_value="<html>[Kmd008]</html>")
         return portal
 
-    async def test_same_screen_reopens_top_before_menu(self):
-        # 同じ画面(前の検索条件が残っている)から同じメニューを開くときは、トップを開き直す
+    async def test_same_screen_goes_to_top_before_menu(self):
+        # 同じ画面(前の検索条件が残っている)から同じメニューを開くときは、ロゴでトップに戻ってから押す
+        portal = self.make_portal("Kmd008")
+        screens = iter([True, False])  # 最初は同じ画面、ロゴで戻ったあとは別の画面
+        portal._has_screen = AsyncMock(side_effect=lambda _page, code: next(screens))
+        await portal._open_menu("学生時間割表", "Kmd008")
+        self.assertEqual(portal._goto_top.await_args_list, [call(for_menu=True), call()])
+
+    async def test_same_screen_reopens_top_when_logo_did_not_leave(self):
+        # ロゴで戻っても同じ画面のままなら、古い画面を読まないようトップを開き直す
         portal = self.make_portal("Kmd008")
         await portal._open_menu("学生時間割表", "Kmd008")
         self.assertEqual(portal._goto_top.await_args_list,
-                         [call(for_menu=True), call(for_menu=True, force=True)])
+                         [call(for_menu=True), call(), call(for_menu=True, force=True)])
 
     async def test_other_screen_uses_menu_directly(self):
         portal = self.make_portal("Bsd007")

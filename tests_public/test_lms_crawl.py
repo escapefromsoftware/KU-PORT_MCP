@@ -157,6 +157,10 @@ class CrawlTest(unittest.TestCase):
         patcher = patch.object(lms, "STATE_PATH", Path(tmp.name) / "state.json")
         patcher.start()
         self.addCleanup(patcher.stop)
+        # 巡回そのものを確かめるので、続けて呼んだときの短い間の控えは使わない(控えは AssignmentsCacheTest で確かめる)
+        env = patch.dict("os.environ", {"KULMS_ASSIGNMENTS_CACHE_SECONDS": "0"})
+        env.start()
+        self.addCleanup(env.stop)
         self.lms = Lms(FakePortal())
         self.lms._fetch_courses = AsyncMock(return_value=[course("A", "4Q"), course("C", "3Q")])
         self.pages = {

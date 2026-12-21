@@ -391,9 +391,23 @@ class Reservations:
                     "services": [{k: v for k, v in s.items() if k != "service_id"} for s in data["services"]]}
         return await self.portal._run(op)
 
+    async def _read(self, url: str) -> str:
+        """予約照会の画面を、ブラウザの画面を動かさずに読む(Ku-Port の画面がそのまま残るので、次の Ku-Port の操作で
+        ポータルを読み込み直さずに済む)。統合認証のセッションが切れているなど、照会の画面が返らなければ、
+        これまでどおりブラウザで統合認証を通して開く。"""
+        page = await self.portal._start()
+        try:
+            resp = await page.context.request.get(url, timeout=NAV_TIMEOUT_MS)
+            if resp.ok and f"//{HOST}/" in resp.url and "Shibboleth.sso" not in resp.url:
+                html = await resp.text()
+                if "reserve-box" in html:
+                    return html
+        except Exception:
+            pass  # 直接読めなければブラウザで開く
+        return await self.portal._content(await self._open(url))
+
     async def _bus_bookings(self) -> list[dict]:
-        page = await self._open(BUS_MYPAGE)
-        return parse_bus_bookings(await self.portal._content(page))
+        return parse_bus_bookings(await self._read(BUS_MYPAGE))
 
     async def bus_bookings(self) -> list[dict]:
         return await self.portal._run(self._bus_bookings)
@@ -574,8 +588,7 @@ class Reservations:
         raise PortalError(f"{day.isoformat()} の枠は表示されません(予約できるのはおよそ{LSC_MAX_WEEKS}週先までです)。")
 
     async def _lsc_bookings(self) -> tuple[list[dict], str]:
-        page = await self._open(LSC_LIST)
-        html = await self.portal._content(page)
+        html = await self._read(LSC_LIST)
         return parse_lsc_bookings(html), _text(_soup(html).select_one(".reserve-box"))
 
     async def lsc_bookings(self) -> dict:
