@@ -30,6 +30,7 @@ from kuport import materials as matmod
 from kuport import parsers
 from kuport import power
 from kuport import schedule as sched
+from kuport import selftest
 from kuport import webprint as wp
 from kuport.portal import ROOT, LoginRequired, Portal, PortalError
 from kuport.yoyaku import LSC_METHODS, LSC_NOTE_MAX, Reservations, norm_time, now_jst
@@ -166,6 +167,7 @@ mcp = MCPServer(
         "ほかに授業アンケートの回答と集計結果、学籍情報・健康診断、学生便覧(PDF)の検索、1日のまとめ(get_daily_brief)があります。"
         "前回の確認から変わったこと(get_changes)、保存済みの教材の本文の検索(search_materials)、その日の授業の資料の一括保存(save_day_materials)、"
         "時間割と課題の期限のカレンダー出力(export_calendar)もできます。"
+        "このサーバー自体が正しく動くかは run_tests で確かめられます。"
         "学籍情報・健康診断は個人情報なので、利用者が求めたときだけ使ってください。"
         "各ツールは実際にポータルを操作するので、1回あたり数秒〜十数秒かかります。"
         "掲示の本文を読む(read_bulletin)とその掲示はポータル上で既読になります。"
@@ -1701,6 +1703,85 @@ async def export_calendar(
         "on_demand": sorted({sched.plain_name(c["name"]) for c in on_demand}),
         "note": "定期試験の日程は入っていません(掲示で確認してください)。",
     }
+
+
+# ------------------------------------------------------------------ 動作テスト
+
+LiveArea = Literal["portal", "lms", "reservations", "library", "webprint", "mail"]
+# 省略時に確かめる範囲。Webプリント(ID・パスワードを毎回送る)とメール(個人情報)は、頼まれたときだけにする
+LIVE_DEFAULT: tuple[LiveArea, ...] = ("portal", "lms", "reservations", "library")
+
+
+async def _check_portal() -> str:
+    data = parsers.parse_timetable(await portal.timetable())
+    if not data["term"]:
+        raise PortalError("時間割表の学期を読み取れませんでした。画面の作りが変わった可能性があります。")
+    return f"時間割 {len(data['classes'])} コマ"
+
+
+async def _check_lms() -> str:
+    courses = await lms.courses()
+    if not courses:
+        raise PortalError("講義が1つもありません。画面の作りが変わった可能性があります。")
+    return f"講義 {len(courses)} 件"
+
+
+async def _check_reservations() -> str:
+    return f"シャトルバスの予約 {len(await yoyaku.bus_bookings())} 件(キャンセル済みを含む)"
+
+
+async def _check_library() -> str:
+    await library.usage()
+    return "利用状況を読み取れた"
+
+
+async def _check_webprint() -> str:
+    data = await webprint.status(False)
+    return f"使えるプリンター {len(data['printers'])} 台"
+
+
+async def _check_mail() -> str:
+    await mail.list("教育用", "受信箱", 1, 1, False, None, False)
+    return "受信箱の一覧を読み取れた"
+
+
+live_tester = selftest.LiveTester({
+    "portal": _check_portal, "lms": _check_lms, "reservations": _check_reservations,
+    "library": _check_library, "webprint": _check_webprint, "mail": _check_mail,
+})
+_test_lock = asyncio.Lock()
+
+
+@mcp.tool(annotations=READ_ONLY)
+async def run_tests(
+    mode: Literal["offline", "live"] = "offline", areas: list[LiveArea] | None = None, keyword: str | None = None
+) -> dict[str, Any]:
+    """この MCP サーバー自体の動作テスト。「テストして」「ちゃんと動く?」や、コードを直した後の確認に使う
+    (Ku-LMS の小テストや試験のことではない。それは list_lms_assignments)。予約・提出などは一切行わない。
+
+    mode="offline"(既定): 同梱のテストを偽の画面で動かす。大学のサーバーにはつながないので、何度でも呼んでよい(10秒ほど)。
+      PC にある今のコードを確かめる。keyword でテスト名の一部を指定すると、それだけを動かす。
+      failures に、失敗したテストの名前と原因。
+    mode="live": 実際の画面を読み取りだけで1つずつ開いて、読み取れるかを確かめる(数十秒)。利用者が実機での確認を頼んだときだけ使う。
+      areas: portal(時間割)・lms(講義一覧)・reservations(バスの予約照会)・library(図書館の利用状況)が既定。
+      webprint(残高の画面)と mail(受信箱)は指定したときだけ。大学のサーバーに負担をかけないよう、5分以内に確かめた範囲は前の結果を返す。
+      login_required があれば、その文面どおりの手順を利用者に伝える。
+    restart_needed: サーバーの起動後に変わったファイル。あれば、ほかのツールと live は古いコードのまま動いているので、
+      クライアントを再起動すると新しいコードになることを利用者に伝える。
+    """
+    if mode == "offline" and areas:
+        raise ToolError("areas は mode=\"live\" のときだけ使えます。")
+    if mode == "live" and keyword:
+        raise ToolError("keyword は mode=\"offline\" のときだけ使えます。")
+    if _test_lock.locked():
+        raise ToolError("ほかのテストを実行中です。終わってからやり直してください。")
+    async with _test_lock:
+        if mode == "live":
+            result = await live_tester.run(list(areas or LIVE_DEFAULT))
+        else:
+            result = await selftest.run_offline((keyword or "").strip() or None)
+    changed = selftest.changed_sources()
+    return {"mode": mode, **result, **({"restart_needed": changed} if changed else {})}
 
 
 if __name__ == "__main__":
