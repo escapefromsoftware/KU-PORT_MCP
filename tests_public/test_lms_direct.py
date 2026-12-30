@@ -80,6 +80,25 @@ class RawPageTest(unittest.TestCase):
     def test_report_page_without_task_script_is_none(self):
         self.assertIsNone(report_page_from_raw(RAW_REPORT.replace("var subjectCon", "var other")))
 
+    def test_report_decodes_javascript_before_uri_and_html(self):
+        raw = r"日本語\u3042\uD83D\uDE00\r\n\x25E6%96%87 &amp;"
+        html = RAW_REPORT.replace("授業の3日後までに", raw).replace("https://example.com/x", r"https:\/\/example.com\/x")
+        data = parse_report(report_page_from_raw(html))
+        self.assertEqual(data["task"], "日本語あ😀\n文 & ワークシート を出す。")
+        self.assertEqual(data["task_urls"], ["https://example.com/x"])
+        self.assertEqual(data["answer_modes"], ["file"])
+
+    def test_report_preserves_literal_escapes_and_quotes(self):
+        raw = r"""A\'B "C" \"D\" \\n \\u3042 C:\\temp\\file"""
+        html = RAW_REPORT.replace("授業の3日後までに", raw)
+        task = parse_report(report_page_from_raw(html))["task"]
+        self.assertEqual(task, r"""A'B "C" "D" \n \u3042 C:\temp\file ワークシート を出す。""")
+
+    def test_bad_subject_encoding_defers_to_browser(self):
+        for raw in (r"\u12", r"\xZZ", r"\uD800", r"\uDC00", "%E3%81"):
+            with self.subTest(raw=raw):
+                self.assertIsNone(report_page_from_raw(RAW_REPORT.replace("授業の3日後までに", raw)))
+
     def test_form_fields_follow_form_data(self):
         self.assertEqual(form_fields(RAW_MATERIAL, "srcl_form"),
                          {"fileId": "", "returnPath": "corsColl", "on": "1", "sel": "b"})
@@ -120,6 +139,12 @@ class OpenMaterialTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_unreadable_direct_page_falls_back_to_browser(self):
         lm = self.make_lms(material_page="<html>別の画面</html>")
+        page, _, kind = await lm._open_material(MID, "講義")
+        self.assertEqual((page, kind), ("PAGE", "02"))
+        lm._eval_nav.assert_awaited_once()
+
+    async def test_unknown_subject_escape_opens_report_in_browser(self):
+        lm = self.make_lms(material_page=RAW_REPORT.replace("授業の3日後までに", r"\u{3042}"))
         page, _, kind = await lm._open_material(MID, "講義")
         self.assertEqual((page, kind), ("PAGE", "02"))
         lm._eval_nav.assert_awaited_once()

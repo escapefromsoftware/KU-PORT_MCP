@@ -516,6 +516,26 @@ def parse_report(html: str) -> dict:
 _SUBJECT_RE = re.compile(r"var\s+subjectCon\s*=\s*'((?:[^'\\]|\\.)*)'\s*;")
 
 
+def _decode_subject(raw: str) -> str:
+    """単引用符の JavaScript 文字列を、スクリプトを実行せずに復元する。"""
+    def to_json(m: re.Match[str]) -> str:
+        token = m[0]
+        if token == '"':
+            return r'\"'
+        if token == r"\'":
+            return "'"
+        if token.startswith(r"\x"):
+            return r"\u00" + token[2:]
+        return token
+
+    # エスケープを一度だけ走査し、\\n (文字としての \n) と \n (改行) を区別する。
+    body = re.sub(r'\\x[0-9a-fA-F]{2}|\\.|"', to_json, raw)
+    task = json.loads('"' + body + '"')
+    if re.search(r"[\ud800-\udfff]", task):
+        raise ValueError("課題文に不完全なサロゲートペアがあります。")
+    return urllib.parse.unquote(task, errors="strict")  # 画面の decodeURIComponent
+
+
 def report_page_from_raw(html: str) -> str | None:
     """直接 HTTP で取ったレポートの画面に、ブラウザなら読み込み後のスクリプトがする書き換えを当てる:
     課題文(スクリプトの subjectCon)を HTMLEditor_subject に入れ、スクリプトが隠す回答欄(text_input/file_input)を
@@ -523,9 +543,10 @@ def report_page_from_raw(html: str) -> str | None:
     m = _SUBJECT_RE.search(html)
     if not m:
         return None
-    task = re.sub(r"\\(.)", r"\1", m.group(1))  # JavaScript の文字列のエスケープを戻す
-    if re.search(r"%[0-9A-Fa-f]{2}", task):
-        task = urllib.parse.unquote(task)  # 画面の decodeURIComponent
+    try:
+        task = _decode_subject(m.group(1))
+    except ValueError:
+        return None  # 未対応のエスケープや壊れた文字列はブラウザで開き直す
     task = html_lib.unescape(task)  # 画面の $(input).html(...).text() で実体参照が戻る
     soup = _soup(html)
     box = soup.find(id="HTMLEditor_subject")
