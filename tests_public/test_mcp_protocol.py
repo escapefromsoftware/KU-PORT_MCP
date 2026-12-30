@@ -41,7 +41,7 @@ class InMemoryTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(two_step, {
             "book_shuttle_bus", "cancel_shuttle_bus_booking", "book_learning_support", "cancel_learning_support_booking",
             "request_library_hold", "request_library_external", "submit_webprint", "cancel_webprint_job",
-            "submit_course_evaluation", "submit_lms_report"})
+            "submit_course_evaluation", "submit_lms_report", "start_lms_quiz", "submit_lms_quiz"})
         for name in two_step:
             with self.subTest(tool=name):
                 self.assertFalse(tools[name].annotations.read_only_hint)

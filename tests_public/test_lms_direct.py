@@ -128,9 +128,21 @@ class OpenMaterialTest(unittest.IsolatedAsyncioTestCase):
         lm = self.make_lms()
         with self.assertRaisesRegex(PortalError, "この講義の教材にない"):
             await lm._open_material("REP0000009999999", "講義")
-        with self.assertRaisesRegex(PortalError, "開くと実施が始まる"):
+        with self.assertRaisesRegex(PortalError, "テストです。このツールでは開きません。.*start_lms_quiz"):
             await lm._open_material("TST0000000000001", "講義")
         lm._open_course.assert_not_awaited()
+
+    async def test_only_the_quiz_tools_open_a_quiz_and_nothing_else(self):
+        lm = self.make_lms()
+        page, _, kind = await lm._open_material("TST0000000000001", "講義", browser=True, kinds=("03",))
+        self.assertEqual((page, kind), ("PAGE", "03"))
+        self.assertIn("'TST0000000000001','03'", lm._eval_nav.await_args.args[1])
+        lm._eval_nav.reset_mock()
+        with self.assertRaisesRegex(PortalError, "レポートです。テストの material_id"):
+            await lm._open_material(MID, "講義", browser=True, kinds=("03",))
+        with self.assertRaisesRegex(PortalError, "start_lms_quiz"):
+            await lm._open_material("TST0000000000001", "講義", browser=True)
+        lm._eval_nav.assert_not_awaited()
 
     async def test_login_required_is_not_swallowed(self):
         lm = self.make_lms()

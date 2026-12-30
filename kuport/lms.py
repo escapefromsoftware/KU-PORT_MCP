@@ -16,7 +16,7 @@
   資料の中身は「外部資料」(URL)か、Ku-LMS に置かれたファイルで、ファイルは KLPF の教材一括オープン機能と同じ
   /lms/srcsSrcl/downloadFile などにフォームを送って取り出す。
 - レポートの提出は、提出画面のフォーム(rptc_form)に回答・ファイル・コメントを入れて送る。テスト・アンケートは
-  開くと実施が始まることがあるので、このファイルでは開かない。
+  資料と同じようには開かない(テストの開始・解答・提出は kuport/quiz.py が、確認の上で行う)。
 """
 
 from __future__ import annotations
@@ -594,6 +594,9 @@ class _NotOpenable(PortalError):
 
 
 def _not_openable(material_id: str, kind: str) -> PortalError:
+    if MATERIAL_TYPES.get(kind) == "テスト":
+        return _NotOpenable(f"{material_id} はテストです。このツールでは開きません。受けるときは start_lms_quiz を使ってください"
+                            "(始める前に、制限時間や再受験の可否を確認します)。")
     return _NotOpenable(f"{material_id} は{MATERIAL_TYPES.get(kind, 'テスト・アンケートなど')}です。開くと実施が始まることがあるので、"
                         "このツールでは開きません。Ku-LMS の画面で利用者が開いてください。")
 
@@ -1364,11 +1367,12 @@ class Lms:
             return html, kind
         raise PortalError("Ku-LMS のセッションが続けて切れたため、教材を開けませんでした。")
 
-    async def _open_material(self, material_id: str, course: str | None,
-                             browser: bool = False) -> tuple[Page | None, str, str]:
+    async def _open_material(self, material_id: str, course: str | None, browser: bool = False,
+                             kinds: tuple[str, ...] = OPENABLE_TYPES) -> tuple[Page | None, str, str]:
         """教材を開く。course があれば講義の画面から、なければ課題一覧(未済のレポートなど)から開く。
         講義が分かれば、まずブラウザを動かさずに直接 HTTP で開く(このとき返す Page は None)。
-        browser=True(レポートの提出)か、直接開けない画面なら、ブラウザで画面をたどって開く。"""
+        browser=True(レポートの提出・テスト)か、直接開けない画面なら、ブラウザで画面をたどって開く。
+        kinds 以外の種類の教材は開かない。"""
         if not re.fullmatch(r"[A-Z]{3}\d{10,}", material_id or ""):
             raise PortalError("material_id は list_lms_materials / list_lms_assignments の material_id(例: SRY0000002550556)を指定してください。")
         self._course_html = None
@@ -1420,7 +1424,9 @@ class Lms:
             hint = "" if course else "資料や提出済みのレポートは course(講義名か講義 ID)も指定してください。"
             raise PortalError(f"{material_id} は{where}にないか、公開が終わっていて開けません。{hint}")
         kind = m.group(1)
-        if kind not in OPENABLE_TYPES:
+        if kind not in kinds:
+            if kind in OPENABLE_TYPES:
+                raise _NotOpenable(f"{material_id} は{MATERIAL_TYPES[kind]}です。{MATERIAL_TYPES[kinds[0]]}の material_id を指定してください。")
             raise _not_openable(material_id, kind)
         html = await self._eval_nav(page, f"kyozaiTitleLink('{material_id}','{kind}')", "yozaiTitle")
         return page, html, kind
