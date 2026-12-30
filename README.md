@@ -52,7 +52,7 @@ Ku-Port には API がないため、Playwright で Microsoft Edge・Google Chro
 | `save_day_materials(date?)` | その日の授業（講義の画面の「授業実施日」がその日の回）の資料をまとめて保存する。ログインが必要になるか保存先に書き込めないときは、そこでやめて残りを返す |
 | `search_materials(query, course?, limit?)` | 保存済みの教材（PDF・Word・PowerPoint・Excel・テキスト）の本文を検索する。文字化けや画像だけで検索できないファイルも知らせる |
 | `read_saved_material(file, first_page?, last_page?)` | 保存済みの教材の本文をページ（スライド・シート）ごとに読む |
-| `submit_lms_report(material_id, course?, file_paths?, answer?, comment?, confirm_token?)` | レポートを提出する（2段階）。ファイル（5個・1つ20MB・合計100MBまで）か回答欄の文章を送る |
+| `submit_lms_report(material_id, course?, file_paths?, answer?, comment?, confirm_token?)` | レポートを提出する（2段階）。ファイル（5個・1つ20MB・合計100MBまで）か回答欄の文章を送る。確認の後で Ku-LMS に出ている内容が変わっていたら、送らずに中止する。提出後は画面を開き直し、送った内容が「提出済」で出ているかを `submitted`（`true` / `false` / 判断できなければ `null`）で返す |
 
 Ku-LMS も統合認証なので、Ku-Port と同じ ID・パスワード・ブラウザのプロファイルでログインします。
 課題一覧の読み方と資料ファイルの取り出し方は [KLPF](https://github.com/SAYUTIM/KLPF)（MIT License）の課題リストアップ・教材一括オープン機能を参考にしました。

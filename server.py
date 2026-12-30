@@ -1252,15 +1252,19 @@ async def submit_lms_report(
 
     1回目は confirm_token なしで呼ぶ: 提出画面を開いて、レポート名・講義・提出期間・状況・送るファイル/回答/コメントを返す
     (まだ提出しない。warnings に期限切れ・前の提出の上書きなどの注意が入る)。その内容を利用者に見せて了承を得たら、
-    同じ引数に confirm_token を付けて呼ぶと提出する。確認の後でファイルの中身が変わると確定できない(確認からやり直す)。
+    同じ引数に confirm_token を付けて呼ぶと提出する。確認の後で、送るファイルの中身や Ku-LMS に出ている内容が変わると
+    提出せずに中止する(確認からやり直す)。
     material_id: list_lms_assignments か list_lms_materials の material_id(REP…)。
     course: 講義 ID か講義名(課題一覧にない=提出済みのレポートを訂正するときは必須)。
     file_paths: 提出するファイルのフルパス(この PC 上。5個まで、1つ20MB・合計100MBまで)。ファイル形式のレポート用。
     answer: 回答欄に書く文章(回答欄のあるレポート用。前の回答は置き換わる)。comment: 教員へのコメント(任意)。
     ファイルを付けて出し直すと、前に出したファイルは消えて新しいファイルに置き換わる(removed_files に消えるファイル)。
     keep_existing_files=True なら前のファイルを残して足す(合わせて5個まで)。
-    利用者が頼んだファイル・文章だけを送ること。提出後に status_after(提出後の状況)を返す。
-    エラーになったときは送り直さずに、get_lms_material で状況を確かめること。
+    利用者が頼んだファイル・文章だけを送ること。提出後に画面を開き直し、submitted を返す:
+    true=送った内容が「提出済」で出ている / false=提出前から何も変わっていない(受け付けられていない) / null=どちらとも言えない
+    (status_check に理由)。true 以外を「提出できた」と伝えないこと。
+    エラーになったときや null のときは送り直さずに、get_lms_material で状況を確かめること
+    (「まだ提出していません」とあるエラーだけは、確認からやり直してよい)。
     """
     paths = [lmsmod.check_upload(p) for p in (file_paths or [])]
     if len({str(p).casefold() for p in paths}) != len(paths):
@@ -1270,12 +1274,20 @@ async def submit_lms_report(
                        files=[(str(p), fp) for p, fp in zip(paths, fingerprints)], answer=answer, comment=comment,
                        keep_existing_files=keep_existing_files)
     if confirm_token:
-        _redeem_token(confirm_token, key)
-        return await lms.submit_report(material_id.strip(), course, paths, answer, comment, commit=True,
-                                       keep_existing_files=keep_existing_files, expected_files=fingerprints)
+        state = _redeem_token(confirm_token, key)
+        try:
+            result = await lms.submit_report(material_id.strip(), course, paths, answer, comment, commit=True,
+                                             keep_existing_files=keep_existing_files, expected_files=fingerprints,
+                                             expected_state=state)
+        except evalmod.NotSent:
+            _committed.pop(key, None)  # 何も送っていないので、すぐ確認からやり直せるようにする
+            raise
+        if result["submitted"] is False:
+            _committed.pop(key, None)  # 受け付けられていないことを確かめたので、同じ内容で出し直せるようにする
+        return result
     result = await lms.submit_report(material_id.strip(), course, paths, answer, comment, commit=False,
                                      keep_existing_files=keep_existing_files)
-    return _preview(result, key)
+    return _preview(result, key, result.get("_pinned"))
 
 
 @mcp.tool(annotations=READ_ONLY)

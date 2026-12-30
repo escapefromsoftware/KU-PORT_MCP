@@ -28,6 +28,7 @@ import json
 import mimetypes
 import re
 import time
+import unicodedata
 import urllib.parse
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -39,6 +40,7 @@ from bs4 import BeautifulSoup, Tag
 from playwright.async_api import APIRequestContext, Page
 
 from . import handbook
+from .evaluation import NotSent
 from .gdrive import Drive, download_name, is_drive_url, safe_name, save_bytes
 from .portal import NAV_TIMEOUT_MS, ROOT, LoginRequired, Portal, PortalError, manual_login_instructions
 from .webprint import fingerprint_bytes
@@ -72,6 +74,7 @@ ASSIGNMENTS_CACHE_SECONDS = 60  # 課題一覧・講義の画面を続けて読�
 SESSION_KEEP_SECONDS = 1800  # ブラウザを閉じた後も、ログイン済みのセッションを使い回す秒数(KULMS_SESSION_KEEP_SECONDS で変更)
 COURSE_PATH = "/lms/homeHoml/linkKougi"
 MATERIAL_PATH = "/lms/corsColl/linkKyozaiTitle"
+VERIFY_WAIT_S = 2.0  # レポートの提出後、画面が変わっていなければこの秒数だけ待ってもう1回見る
 _monotonic = time.monotonic  # 控えの経過時間を測る時計(テストで差し替える)
 
 
@@ -594,6 +597,52 @@ class _NotOpenable(PortalError):
 def _not_openable(material_id: str, kind: str) -> PortalError:
     return _NotOpenable(f"{material_id} は{MATERIAL_TYPES.get(kind, 'テスト・アンケートなど')}です。開くと実施が始まることがあるので、"
                         "このツールでは開きません。Ku-LMS の画面で利用者が開いてください。")
+
+
+def _same_text(value: str | None) -> str:
+    """同じ文章かを比べるための形(改行・空白の違いは、読み方によって変わるので無視する)。"""
+    return _clean(unicodedata.normalize("NFC", value or ""))
+
+
+def _is_done(status: str | None) -> bool:
+    return bool(status) and status.startswith(DONE_STATUSES)
+
+
+def report_state(info: dict) -> dict:
+    """レポートの画面(parse_report)から、いま Ku-LMS に出ている内容を取り出す。
+    確認してから確定するまでに変わっていないかと、提出で変わったかを比べるのに使う。"""
+    return {
+        "files": [[name, fid] for name, fid in zip(info["existing_files"], info["existing_file_ids"])],
+        "answer": _same_text(info["current_answer"]),
+        "done": _is_done(info["status"]),
+    }
+
+
+def judge_submission(before: dict, after_info: dict, names: list[str], replace: bool, answer: str | None,
+                     comment: str | None) -> tuple[bool | None, str]:
+    """提出後に開き直した画面から (提出できたか, 理由) を決める。送った内容がそのまま出ていて「提出済」なら True、
+    提出前と何も変わっていなければ False、どちらとも言えなければ None。"""
+    after = report_state(after_info)
+    missing = []
+    if names:
+        wanted = names if replace else [name for name, _ in before["files"]] + names
+        old_ids = {fid for _, fid in before["files"]}
+        ids = [fid for _, fid in after["files"]]
+        if sorted(map(_same_text, wanted)) != sorted(_same_text(name) for name, _ in after["files"]):
+            missing.append("ファイル")
+        elif replace and (None in ids or old_ids & set(ids)):
+            missing.append("ファイル")  # 同じ名前でも、前に出したファイルのままなら置き換わっていない
+    if answer is not None and after["answer"] != _same_text(answer):
+        missing.append("回答")
+    if not missing and after["done"]:
+        if comment is not None and _same_text(after_info["current_comment"]) != _same_text(comment):
+            return None, "送ったファイル・回答は出ていますが、コメントは画面で確かめられませんでした。"
+        return True, "提出後の画面に、送った内容がそのまま出ています。"
+    if missing and after == before:
+        return False, "提出後の画面が、提出前と変わっていません。"
+    if missing:
+        return None, f"提出後の画面の{'・'.join(missing)}が、送った内容と一致しません。"
+    return None, f"送った内容は出ていますが、状況が「{after_info['status']}」です。"
 
 
 def check_upload(file_path: str) -> Path:
@@ -1469,10 +1518,14 @@ class Lms:
 
     async def submit_report(self, material_id: str, course: str | None, files: list[Path], answer: str | None,
                             comment: str | None, commit: bool, keep_existing_files: bool = False,
-                            expected_files: list[str] | None = None) -> dict:
+                            expected_files: list[str] | None = None, expected_state: dict | None = None) -> dict:
         """レポートを提出する。commit=False なら提出画面を読んで内容を確かめるだけ(何も送らない)。
+        commit=True なら、送るファイル(expected_files)と Ku-LMS に出ている内容(expected_state。確認時の _pinned)が
+        確認時のままなのを確かめてから送る。送る前に失敗したときは NotSent を出す。
         ファイルを付けて出し直すときは、前に出したファイルを画面の[クリア]と同じ方法で消してから送る
         (Ku-LMS は前のファイルを残したまま新しいファイルを足すため)。keep_existing_files=True なら残す。"""
+        progress = {"sent": False}
+
         async def op():
             # 確かめるだけなら直接 HTTP で読む。実際に送るときは、これまでどおりブラウザで画面をたどる
             page, html, kind = await self._open_material(material_id, course, browser=commit)
@@ -1520,16 +1573,22 @@ class Lms:
                 warnings.append(f"状況は「{info['status']}」です。提出すると前の提出内容を訂正(上書き)します(提出後の訂正: {info['correction']})。")
             if warnings:
                 preview["warnings"] = warnings
+            before = report_state(info)
             if not commit:
-                return preview
+                return {**preview, "_pinned": before}
+            if expected_state is None:
+                raise PortalError("確認時の提出状況の情報がありません。")
+            if before != expected_state:
+                raise PortalError("確認した後で、Ku-LMS に出ているファイル・回答・提出状況が変わりました"
+                                  f"(今のファイル: {'、'.join(info['existing_files']) or 'なし'}、状況: {info['status']})。")
             if expected_files is None or len(expected_files) != len(files):
-                raise PortalError("確認時のファイル情報がありません。確認からやり直してください。")
+                raise PortalError("確認時のファイル情報がありません。")
             uploads = []
             for f, expected in zip(files, expected_files):
                 with f.open("rb") as stream:
                     data = stream.read(REPORT_FILE_MAX + 1)
                 if fingerprint_bytes(data) != expected:
-                    raise PortalError(f"確認後に {f.name} の中身が変わったため、提出を中止しました。確認からやり直してください。")
+                    raise PortalError(f"確認後に {f.name} の中身が変わったため、提出を中止しました。")
                 uploads.append({
                     "name": f.name,
                     "mimeType": mimetypes.guess_type(f.name)[0] or "application/octet-stream",
@@ -1545,6 +1604,7 @@ class Lms:
             for i, upload in enumerate(uploads):
                 await page.set_input_files(f"input[name='makeFile[{i}]']", upload)
             # [提出]ボタン(repoSubmit)は確認ダイアログのあとフォームを送るだけなので、同じフォームを直接送る
+            progress["sent"] = True  # ここから先の失敗は、送れているかもしれない
             async with page.expect_navigation(wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS * 4):
                 await page.evaluate("""() => {
                     const f = document.getElementById('rptc_form');
@@ -1566,19 +1626,37 @@ class Lms:
                     "自動で再送せず、Ku-LMSで提出内容を確認してください。"
                 ),
             )
-            # 提出後の状況を課題一覧(または講義)から開き直して確かめる
+            # 提出後の画面を講義から開き直して、送った内容が出ているかを確かめる
+            where = course or self._course_of.get(material_id) or info["course"]
+            result["status_after"] = None
             try:
-                _, again, _ = await self._open_material(material_id, course or self._course_of.get(material_id)
-                                                        or info["course"])
-                result["status_after"] = parse_report(again)["status"]
-            except Exception as e:  # 提出済みで課題一覧から消えた場合など
-                result["status_after"] = None
+                for wait in (0, VERIFY_WAIT_S):  # 反映が遅れているだけかもしれないので、変わっていなければもう1回だけ見る
+                    await asyncio.sleep(wait)
+                    _, again, _ = await self._open_material(material_id, where)
+                    now = parse_report(again)
+                    submitted, reason = judge_submission(before, now, [f.name for f in files], replace, answer, comment)
+                    if submitted is not False:
+                        break
+            except Exception as e:  # 期限が過ぎて開けなくなった場合など
                 result["status_check"] = f"提出後の状況を確かめられませんでした: {str(e)[:120]}"
+                return result
+            result.update(status_after=now["status"], files_after=now["existing_files"], status_check=reason)
+            if submitted:
+                result.update(submitted=True, submission_result="confirmed")
+                del result["next_step"]
+            elif submitted is False:
+                result.update(submitted=False, submission_result="not_accepted", next_step=(
+                    "提出は受け付けられていないようです。message があれば利用者に伝え、自動で再送せずに、"
+                    "出し直すかどうかを利用者に確かめてから、confirm_token なしで確認からやり直してください。"))
             return result
         if not commit:
             return await self.portal._run(op)
         try:
             return await self.portal._run_once(op)
+        except PortalError as e:
+            if progress["sent"]:
+                raise
+            raise NotSent(f"{e}\nまだ提出していません。confirm_token なしで呼び直して、確認からやり直してください。") from e
         finally:
             # 送ったら(失敗しても)課題の状況が変わり得るので、控えを捨てる
             self._assignments_cache = self._at_course = None
