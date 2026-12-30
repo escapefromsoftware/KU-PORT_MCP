@@ -26,7 +26,7 @@ from dotenv import load_dotenv
 # ToolError を継承すると、MCP SDK がメッセージをそのままクライアント(Claude)に返す。
 # 普通の例外だと「Error executing tool」だけになり、手動ログインの案内などが伝わらない
 from mcp.server.mcpserver.exceptions import ToolError
-from playwright.async_api import BrowserContext, Page, Playwright, async_playwright
+from playwright.async_api import APIRequestContext, BrowserContext, Page, Playwright, async_playwright
 
 ROOT = Path(__file__).resolve().parent.parent
 # 下の設定を .env にも書けるよう先に読む(すでに環境変数にある値は上書きしない)
@@ -278,6 +278,9 @@ class Portal:
         self._pw: Playwright | None = None
         self._ctx: BrowserContext | None = None
         self._page: Page | None = None
+        self._http_open = False  # ブラウザなしの HTTP(http_context)を使っているか
+        # 閉じる直前に呼ぶ async 関数(Ku-LMS が、開き直さずに済むようセッションを控えておくのに使う)
+        self.before_close: list = []
 
     # ------------------------------------------------------------------ 起動・終了
 
@@ -290,12 +293,26 @@ class Portal:
             self._pw = await async_playwright().start()
         self._ctx = await self._launch()
         self._started_at = time.time()
-        self._last_used = asyncio.get_running_loop().time()
-        if self._watch_task is None or self._watch_task.done():
-            self._watch_task = asyncio.create_task(self._watch())
+        self._ensure_watch()
         self._page = self._ctx.pages[0] if self._ctx.pages else await self._ctx.new_page()
         self._page.set_default_timeout(NAV_TIMEOUT_MS)
         return self._page
+
+    def _ensure_watch(self) -> None:
+        self._last_used = asyncio.get_running_loop().time()
+        if self._watch_task is None or self._watch_task.done():
+            self._watch_task = asyncio.create_task(self._watch())
+
+    async def http_context(self, cookies: list[dict], user_agent: str) -> APIRequestContext:
+        """ブラウザを起動せず(プロファイルも使わず)に、渡した Cookie で HTTP だけを送る入れ物を作る。
+        ブラウザと同じく、しばらく使われなければ _watch が閉じる。"""
+        if self._pw is None:
+            self._pw = await async_playwright().start()
+        http = await self._pw.request.new_context(
+            storage_state={"cookies": cookies, "origins": []}, user_agent=user_agent)
+        self._http_open = True
+        self._ensure_watch()
+        return http
 
     async def _launch(self) -> BrowserContext:
         """Edge を起動する。プロファイルが使用中なら、使っている側に解放を依頼して起動をやり直す。"""
@@ -348,20 +365,30 @@ class Portal:
     def _idle(self) -> bool:
         return self.idle_seconds >= 0 and asyncio.get_running_loop().time() - self._last_used >= self.idle_seconds
 
+    def _should_close(self) -> bool:
+        if self._ctx is not None:
+            return self._idle() or self._release_requested()
+        return self._http_open and self._idle()  # プロファイルは使っていないので、解放の依頼は関係ない
+
     async def _watch(self) -> None:
-        """Edge を開いている間、1秒ごとに「しばらく使われていない」「他から解放を頼まれた」を確認し、該当すれば閉じる。
-        操作中はロックが空くまで待つので、実行中のツールを途中で止めることはない。"""
-        while self._ctx is not None:
+        """Edge(か、ブラウザなしの HTTP)を開いている間、1秒ごとに「しばらく使われていない」「他から解放を頼まれた」を
+        確認し、該当すれば閉じる。操作中はロックが空くまで待つので、実行中のツールを途中で止めることはない。"""
+        while self._ctx is not None or self._http_open:
             await asyncio.sleep(1)
-            if self._ctx is None or not (self._idle() or self._release_requested()):
+            if not self._should_close():
                 continue
             async with self._lock:
                 # ロック待ちの間に操作があれば _last_used が新しくなっているので、条件を確認し直す
-                if self._ctx is not None and (self._idle() or self._release_requested()):
+                if self._should_close():
                     await self.close()
 
     async def close(self) -> None:
         """Edge と Playwright を閉じ、保持している参照を空にする(途中で失敗しても参照は必ず空にする)。"""
+        for hook in getattr(self, "before_close", ()):
+            try:
+                await asyncio.wait_for(hook(), 3)
+            except Exception:
+                pass  # 控えを取れなくても、次に使うときログインし直すだけ
         try:
             if self._ctx:
                 try:
@@ -375,6 +402,7 @@ class Portal:
                     pass
         finally:
             self._pw = self._ctx = self._page = None
+            self._http_open = False
             self._timetable_state = None
 
     # ------------------------------------------------------------------ 共通ヘルパー

@@ -270,7 +270,7 @@ class AssignmentsCacheTest(unittest.IsolatedAsyncioTestCase):
         lm = Lms(FakePortal())
         self.calls = 0
 
-        async def fresh(full_check):
+        async def fresh(full_check, include_learning_support):
             self.calls += 1
             lm.assignments_info = {"source": "courses", "full_check": full_check}
             return [{"material_id": f"M{self.calls}"}]

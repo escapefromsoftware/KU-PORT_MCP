@@ -1079,7 +1079,8 @@ async def list_lms_assignments(
     講義の画面が読めなかったときは Ku-LMS の「課題一覧」画面を読む(25秒ほどかかる)。開くだけでは「参照済」にならない。
     days: 今から何日以内に期限が来るものだけにするか(省略時は期限が先のものすべて)。
     include_no_deadline: 期限の設定がないものも含める(既定は除く)。
-    include_learning_support: 学習支援センターの自習用テスト(数学・英語・物理で100件以上ある)も含める(既定は除く)。
+    include_learning_support: 学習支援センターの自習用テスト(数学・英語・物理で100件以上ある)も含める
+    (既定は除き、その講義の画面も開かない。total_on_lms にも数えない)。
     full_check: True なら講義の画面ではなく「課題一覧」画面を読む(取りこぼしが心配なとき)。
     各件: deadline(日本時間。画面の「24:00」は翌日 0:00)、hours_left(残り時間)、kind(レポート/テスト/アンケート)、
     title、status(未提出/未実施/未参照/未回答/実施中)、course、term、slot(曜日時限)、teacher、
@@ -1088,7 +1089,7 @@ async def list_lms_assignments(
     """
     if days is not None and days < 0:
         raise ToolError("days は 0 以上で指定してください。")
-    items = await lms.assignments(full_check=full_check)
+    items = await lms.assignments(full_check=full_check, include_learning_support=include_learning_support)
     due = _lms_due(items, days, include_no_deadline, include_learning_support)
     return {
         "as_of": now_jst().isoformat(timespec="minutes"),
