@@ -40,9 +40,8 @@ from bs4 import BeautifulSoup, Tag
 from playwright.async_api import APIRequestContext, Page
 
 from . import handbook
-from .evaluation import NotSent
 from .gdrive import Drive, download_name, is_drive_url, safe_name, save_bytes
-from .portal import NAV_TIMEOUT_MS, ROOT, LoginRequired, Portal, PortalError, manual_login_instructions
+from .portal import NAV_TIMEOUT_MS, ROOT, LoginRequired, NotSent, Portal, PortalError, manual_login_instructions
 from .webprint import fingerprint_bytes
 from .yoyaku import now_jst
 

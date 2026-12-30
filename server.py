@@ -11,7 +11,7 @@ import json
 import re
 import secrets
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable
 from contextlib import asynccontextmanager
 from datetime import date as Date, datetime, timedelta
 from typing import Any, Literal
@@ -32,7 +32,7 @@ from kuport import power
 from kuport import schedule as sched
 from kuport import selftest
 from kuport import webprint as wp
-from kuport.portal import ROOT, LoginRequired, Portal, PortalError
+from kuport.portal import ROOT, LoginRequired, NotSent, Portal, PortalError
 from kuport.yoyaku import LSC_METHODS, LSC_NOTE_MAX, Reservations, norm_time, now_jst
 
 portal = Portal()
@@ -115,6 +115,15 @@ def _redeem_token(token: str, key: str) -> Any:
         del _pending[t]
     _committed[key] = time.monotonic()
     return entry[2]
+
+
+async def _commit(key: str, run: Awaitable[dict]) -> dict:
+    """_redeem_token の後の確定の操作。何も確定していないことが確実な失敗なら、すぐ確認からやり直せるようにする。"""
+    try:
+        return await run
+    except NotSent:
+        _committed.pop(key, None)
+        raise
 
 
 def _preview(result: dict, key: str, pinned: Any = None) -> dict:
@@ -333,7 +342,7 @@ async def get_syllabus(course_code: str, name: str | None = None, year: int | No
     """授業のシラバスを取得する。course_code は get_timetable や search_syllabus の code(例: A1234567)。
 
     今学期の時間割になければシラバス検索で探す。その場合は name(授業名の一部)を渡すと確実に見つかる。
-    year は開講年度(省略時は画面の既定)。
+    year は開講年度(省略時は今の時間割か、画面の既定の年度)。時間割と違う年度を指定すると、その年度で検索する。
     """
     data = parsers.parse_syllabus(await portal.syllabus(course_code, name, year))
     if data is None:
@@ -447,6 +456,7 @@ async def book_shuttle_bus(
     1回目は confirm_token を付けずに呼ぶ: 最終確認画面まで進め、予約内容と confirm_token を返す(まだ予約されない)。
     利用者に内容を見せて了承を得たら、同じ引数に confirm_token を付けて呼ぶと確定し、予約番号を返す。
     date: YYYY-MM-DD / direction: 「八王子→新宿」か「新宿→八王子」/ departure_time: 発車時刻 HH:MM(get_shuttle_bus の time)。
+    確認から確定までの間に、その便がなくなったり内容が変わったりしていたら中止する(同じ時刻の別の便には替えない)。
     予約は出発30分前まで。同じ日の同じ行先は1便しか予約できない(便を変えるには先にキャンセルする)。
     定期券がなければ運賃は乗車時に係員へ支払う。
     """
@@ -454,9 +464,10 @@ async def book_shuttle_bus(
     t = _parse_time(departure_time, "departure_time")
     key = _confirm_key("bus_book", date=day, direction=direction, time=t)
     if confirm_token:
-        _redeem_token(confirm_token, key)
-        return await yoyaku.bus_book(direction, day, t, commit=True)
-    return _preview(await yoyaku.bus_book(direction, day, t, commit=False), key)
+        expected = _redeem_token(confirm_token, key)
+        return await _commit(key, yoyaku.bus_book(direction, day, t, commit=True, expected=expected))
+    result = await yoyaku.bus_book(direction, day, t, commit=False)
+    return _preview(result, key, result.get("_pinned"))
 
 
 @mcp.tool(annotations=CANCELLING)
@@ -471,7 +482,7 @@ async def cancel_shuttle_bus_booking(reservation_number: str, confirm_token: str
     key = _confirm_key("bus_cancel", number=number)
     if confirm_token:
         _redeem_token(confirm_token, key)
-        return await yoyaku.bus_cancel(number, commit=True)
+        return await _commit(key, yoyaku.bus_cancel(number, commit=True))
     return _preview(await yoyaku.bus_cancel(number, commit=False), key)
 
 
@@ -553,9 +564,10 @@ async def book_learning_support(
     key = _confirm_key("lsc_book", subject=subject.strip(), date=day, time=t, teacher=who,
                        method=method, question=q, students=students)
     if confirm_token:
-        _redeem_token(confirm_token, key)
-        return await yoyaku.lsc_book(subject, day, t, who, method, q, students, commit=True)
-    return _preview(await yoyaku.lsc_book(subject, day, t, who, method, q, students, commit=False), key)
+        expected = _redeem_token(confirm_token, key)
+        return await _commit(key, yoyaku.lsc_book(subject, day, t, who, method, q, students, commit=True, expected=expected))
+    result = await yoyaku.lsc_book(subject, day, t, who, method, q, students, commit=False)
+    return _preview(result, key, result.get("_pinned"))
 
 
 @mcp.tool(annotations=CANCELLING)
@@ -573,7 +585,7 @@ async def cancel_learning_support_booking(
     key = _confirm_key("lsc_cancel", date=day, time=t)
     if confirm_token:
         expected = _redeem_token(confirm_token, key)
-        return await yoyaku.lsc_cancel(day, t, commit=True, expected=expected)
+        return await _commit(key, yoyaku.lsc_cancel(day, t, commit=True, expected=expected))
     result = await yoyaku.lsc_cancel(day, t, commit=False)
     return _preview(result, key, result.get("_pinned"))
 
@@ -677,7 +689,8 @@ async def request_library_hold(
                        holding=(holding_no or "").strip(), note=note.strip())
     if confirm_token:
         pinned = _redeem_token(confirm_token, key)
-        return await library.request_hold(bibid.strip(), pinned, pickup, phone.strip(), note.strip(), commit=True)
+        return await _commit(
+            key, library.request_hold(bibid.strip(), pinned, pickup, phone.strip(), note.strip(), commit=True))
     result = await library.request_hold(
         bibid.strip(), (holding_no or "").strip() or None, pickup, phone.strip(), note.strip(), commit=False
     )
@@ -802,11 +815,7 @@ async def submit_course_evaluation(
     key = _confirm_key("course_evaluation", course_code=code, survey=name, answers=answers)
     if confirm_token:
         expected = _redeem_token(confirm_token, key)
-        try:
-            return await evaluation.submit(code, name, answers, commit=True, expected=expected)
-        except evalmod.NotSent:
-            _committed.pop(key, None)  # 何も送っていないので、すぐ確認からやり直せるようにする
-            raise
+        return await _commit(key, evaluation.submit(code, name, answers, commit=True, expected=expected))
     result = await evaluation.submit(code, name, answers, commit=False)
     return _preview(result, key, result["_pinned"])
 
@@ -1010,7 +1019,8 @@ async def submit_webprint(
                        copies=copies, color=color, duplex=duplex, paper=paper)
     if confirm_token:
         expected = _redeem_token(confirm_token, key)
-        return await webprint.submit(path, printer, copies, color, duplex, paper, commit=True, expected=expected)
+        return await _commit(
+            key, webprint.submit(path, printer, copies, color, duplex, paper, commit=True, expected=expected))
     fingerprint = wp.file_fingerprint(path)
     result = await webprint.submit(path, printer, copies, color, duplex, paper, commit=False)
     return _preview(result, key, fingerprint)
@@ -1027,7 +1037,7 @@ async def cancel_webprint_job(job_id: int, confirm_token: str | None = None) -> 
     key = _confirm_key("webprint_cancel", job_id=job_id)
     if confirm_token:
         expected = _redeem_token(confirm_token, key)
-        return await webprint.cancel(job_id, commit=True, expected=expected)
+        return await _commit(key, webprint.cancel(job_id, commit=True, expected=expected))
     result = await webprint.cancel(job_id, commit=False)
     return _preview(result, key, result.get("_pinned"))
 
@@ -1180,7 +1190,7 @@ async def save_lms_link(url: str, course: str | None = None, lesson: str | None 
     url: drive.google.com(ファイル・フォルダ)か docs.google.com(ドキュメント・スライド・スプレッドシート)のリンク。
     course: 保存するフォルダ名にする講義名か講義 ID(省略時は「その他」)。
     lesson: そのリンクが書かれていた授業のタイトル(list_lms_materials の title)。指定すると <講義名>/<番号 授業>/ に入れる。
-    フォルダのリンクは中のファイルを保存する(2段・100件まで)。
+    フォルダのリンクは中のファイルを保存する(2段・100件まで)。取り出さなかったファイルやフォルダは errors に入るので、利用者に伝えること。
     """
     return await lms.save_link(url.strip(), course, lmsmod.save_root(), lesson)
 
@@ -1277,13 +1287,9 @@ async def submit_lms_report(
                        keep_existing_files=keep_existing_files)
     if confirm_token:
         state = _redeem_token(confirm_token, key)
-        try:
-            result = await lms.submit_report(material_id.strip(), course, paths, answer, comment, commit=True,
-                                             keep_existing_files=keep_existing_files, expected_files=fingerprints,
-                                             expected_state=state)
-        except evalmod.NotSent:
-            _committed.pop(key, None)  # 何も送っていないので、すぐ確認からやり直せるようにする
-            raise
+        result = await _commit(key, lms.submit_report(
+            material_id.strip(), course, paths, answer, comment, commit=True, keep_existing_files=keep_existing_files,
+            expected_files=fingerprints, expected_state=state))
         if result["submitted"] is False:
             _committed.pop(key, None)  # 受け付けられていないことを確かめたので、同じ内容で出し直せるようにする
         return result
@@ -1440,8 +1446,8 @@ async def request_library_external(
                        note=note.strip(), color=color, source=source)
     if confirm_token:
         _redeem_token(confirm_token, key)
-        return await library.request_external(kind, fields, pickup, phone.strip(), note.strip(), color, source,
-                                              commit=True)
+        return await _commit(key, library.request_external(
+            kind, fields, pickup, phone.strip(), note.strip(), color, source, commit=True))
     return _preview(await library.request_external(kind, fields, pickup, phone.strip(), note.strip(), color, source,
                                                    commit=False), key)
 

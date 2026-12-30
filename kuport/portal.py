@@ -18,6 +18,7 @@ import struct
 import sys
 import time
 import unicodedata
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
@@ -99,7 +100,14 @@ def _extract_timetable_state(html: str, page_url: str) -> dict | None:
             buttons.setdefault(m.group(0), btn["id"])
     if not action or not buttons:
         return None
-    return {"action": action, "fields": fields, "buttons": buttons}
+    # 表示している年度(「2026年度 後期(4Q)」の見出し)
+    legend = next((m for node in soup.select("fieldset legend") if (m := re.search(r"(\d{4})年度", node.get_text()))), None)
+    return {"action": action, "fields": fields, "buttons": buttons, "year": int(legend[1]) if legend else None}
+
+
+def _academic_year_now() -> int:
+    today = datetime.now(timezone(timedelta(hours=9)))
+    return today.year - (today.month < 4)
 
 
 def _parse_partial_updates(xml_text: str) -> list[tuple[str, str]]:
@@ -170,6 +178,10 @@ def generate_totp(secret: str, *, period: int = 30, digits: int = 6, now: float 
 
 class PortalError(ToolError):
     """ポータル操作の失敗。メッセージはそのまま Claude に返すので、利用者がやるべきことを書く。"""
+
+
+class NotSent(PortalError):
+    """確定のボタンを押す前に止まった(か、受け付けられなかったことが確実な)失敗。何も確定していないので、確認からすぐやり直せる。"""
 
 
 class LoginRequired(PortalError):
@@ -814,6 +826,18 @@ class Portal:
             finally:
                 self._last_used = asyncio.get_running_loop().time()
 
+    async def _run_commit(self, op, progress: dict):
+        """_run_once と同じだが、確定のボタンを押す前(progress["sent"] が True になる前)の失敗は NotSent にする。
+        op は、ボタンを押す直前に progress["sent"] = True とすること。"""
+        try:
+            return await self._run_once(op)
+        except NotSent:
+            raise
+        except PortalError as e:
+            if progress["sent"]:
+                raise
+            raise NotSent(f"{e}\nまだ確定していません。confirm_token なしで呼び直して、確認からやり直してください。") from e
+
     async def open_sso(self, url: str, host: str) -> Page:
         """統合認証(SECIOSS)でログインする学内サイトの url を開く。SECIOSS にログインしていなければ、
         Ku-Port のトップを開いて自動ログインしてから開き直す。host はログイン後にいるはずのホスト名。"""
@@ -896,6 +920,25 @@ class Portal:
         await asyncio.sleep(0.1)
         await self._wait_ajax_idle(page, 5_000)
 
+    async def _fill_year(self, page: Page, input_id: str, year: int) -> None:
+        """年度の欄(PrimeFaces の Spinner)に、キー入力で入れる。Spinner は打鍵のときに値を覚え、欄を離れると
+        覚えている値に書き戻すので、_fill のように値だけを書き換えると、検索するときに元の年度に戻ってしまう。"""
+        box = page.locator(f"[id='{input_id}']")
+        if await box.input_value() == str(year):
+            return
+        await box.select_text()
+        await box.press_sequentially(str(year))
+        await box.press("Tab")
+        await asyncio.sleep(0.2)  # change の Ajax は 0.1 秒遅れて始まる
+        await self._wait_ajax_idle(page, 5_000)
+        await self._check_year(page, input_id, year)
+
+    async def _check_year(self, page: Page, input_id: str, year: int) -> None:
+        """年度の欄が year のままか(違う年度の内容を、頼まれた年度のものとして返さないため)。"""
+        shown = await page.locator(f"[id='{input_id}']").input_value()
+        if shown != str(year):
+            raise PortalError(f"年度を {year} にできませんでした(画面の年度: {shown or '空'})。指定できない年度の可能性があります。")
+
     async def _submit(self, page: Page, button_id: str) -> str:
         """検索・表示ボタンを押し、Ajax の応答と画面の書き換えを待って HTML を返す。"""
         button = page.locator(f"[id='{button_id}']")
@@ -923,8 +966,8 @@ class Portal:
 
     def _remember_timetable_state(self, html: str, page_url: str) -> dict | None:
         state = _extract_timetable_state(html, page_url)
-        if state is not None:
-            self._timetable_state = (getattr(self, "_started_at", 0.0), state)
+        # 授業のない時間割に切り替えたときは、前の画面のフォームを使わないように忘れる
+        self._timetable_state = None if state is None else (getattr(self, "_started_at", 0.0), state)
         return state
 
     async def timetable(self, year: int | None = None, term: str | None = None) -> str:
@@ -935,10 +978,12 @@ class Portal:
                 html = await self._content(page)
             else:
                 if year is not None:
-                    await self._fill(page, "funcForm:nendo_input", str(year))
+                    await self._fill_year(page, "funcForm:nendo_input", year)
                 if term is not None:
                     await self._select(page, "funcForm:gakki_input", term)
                 html = await self._submit(page, "funcForm:search")
+                if year is not None:
+                    await self._check_year(page, "funcForm:nendo_input", year)
             self._remember_timetable_state(html, page.url)
             return html
         return await self._run(op)
@@ -1278,14 +1323,20 @@ class Portal:
         """授業コード(例: A1234567)のシラバスを開いた HTML を返す。
 
         まず控えた時間割フォームへの直接 AJAX POST(高速)を試し、なければ時間割画面・シラバス検索にフォールバックする。
+        year を指定したときは、時間割がその年度のものである場合だけ時間割から開く(同じ授業コードでも年度で内容が違うため)。
         """
         code = course_code.strip()
+
+        def year_matches(state: dict | None) -> bool:
+            return year is None or (state or {}).get("year") == year
 
         async def from_timetable():
             page = await self._start()
             if not (await self._is_portal(page) and await self._has_screen(page, "Kmd008") and not await self._logged_out()):
                 page = await self._open_menu("学生時間割表", "Kmd008")
-            self._remember_timetable_state(await self._content(page), page.url)
+            state = self._remember_timetable_state(await self._content(page), page.url)
+            if not year_matches(state):
+                return None
             try:
                 direct = await self._syllabus_via_direct_post(page, code)
                 if direct:
@@ -1313,8 +1364,10 @@ class Portal:
             return await self._open_dialog(page, link.first, "pkx02301:dialog")
 
         async def op():
+            cached = getattr(self, "_timetable_state", None)
+            in_timetable = cached is not None and year_matches(cached[1])
             try:
-                if getattr(self, "_timetable_state", None) is not None:
+                if in_timetable:
                     page = await self._start()
                     direct = await self._syllabus_via_direct_post(page, code)
                     if direct:
@@ -1323,7 +1376,10 @@ class Portal:
                 raise
             except Exception:
                 self._timetable_state = None
-            return await from_timetable() or await from_search()
+            # 時間割の画面は今年度のものが開くので、ほかの年度を指定されたときは開かずに検索する
+            if in_timetable or year is None or year == _academic_year_now():
+                return await from_timetable() or await from_search()
+            return await from_search()
         return await self._run(op)
 
     async def _syllabus_search_page(
@@ -1338,10 +1394,12 @@ class Portal:
         if keyword:
             await self._fill(page, "funcForm:keyword", keyword)
         if year is not None:
-            await self._fill(page, "funcForm:kaikoNendo_input", str(year))
+            await self._fill_year(page, "funcForm:kaikoNendo_input", year)
         if term:
             await self._select(page, "funcForm:kaikoGakki_input", term)
         await self._submit(page, "funcForm:search")
+        if year is not None:
+            await self._check_year(page, "funcForm:kaikoNendo_input", year)
         return page
 
     async def syllabus_search(

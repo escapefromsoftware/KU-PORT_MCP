@@ -67,7 +67,9 @@ class InMemoryTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("次の4行を貼り付けてください", text_of(result))
 
     async def test_a_booking_is_sent_once_and_only_with_the_token(self):
-        book = AsyncMock(side_effect=lambda *a, commit: {"status": "booked" if commit else "preview"})
+        # 確認で決まった便(_pinned)は、利用者には見せず、確定のときにそのまま渡す
+        book = AsyncMock(side_effect=lambda *a, commit, expected=None: {
+            "status": "booked" if commit else "preview", **({} if commit else {"_pinned": {"service": ["便", "乗り場"]}})})
         with patch.object(server.yoyaku, "bus_book", book):
             async with Client(server.mcp) as client:
                 preview = (await client.call_tool("book_shuttle_bus", BOOKING)).structured_content
@@ -78,6 +80,8 @@ class InMemoryTest(unittest.IsolatedAsyncioTestCase):
                 done = await client.call_tool("book_shuttle_bus", {**BOOKING, "confirm_token": preview["confirm_token"]})
                 again = await client.call_tool("book_shuttle_bus", {**BOOKING, "confirm_token": preview["confirm_token"]})
         self.assertEqual(preview["status"], "preview")
+        self.assertNotIn("_pinned", preview)
+        self.assertEqual(book.await_args.kwargs["expected"], {"service": ["便", "乗り場"]})
         self.assertTrue(wrong.is_error and other.is_error and again.is_error)
         self.assertEqual(done.structured_content["status"], "booked")
         self.assertEqual([c.kwargs["commit"] for c in book.await_args_list], [False, True])

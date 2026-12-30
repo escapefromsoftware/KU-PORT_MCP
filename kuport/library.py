@@ -548,6 +548,8 @@ class Library:
                            note: str, commit: bool) -> dict:
         """資料の予約依頼。commit=False なら依頼内容確認画面まで進んで内容を返すだけ(申込の確定はしない)。
         holding_no は所蔵の No.(省略時は最初の所蔵)。確認段階で決まった No. を _pinned で返すので、確定時はそれを渡す。"""
+        progress = {"sent": False}
+
         async def op():
             before = _reservation_count(parse_usage(await self._usage_html())) if commit else None
             page = await self._login()
@@ -603,6 +605,7 @@ class Library:
             final = page.locator("a[onclick*='rsvexe.do']:has(img[alt='決定'])")
             if await final.count() != 1:
                 raise PortalError("確認画面の決定ボタンを特定できなかったため、申込を中止しました。サイトから操作してください。")
+            progress["sent"] = True
             done = None
             try:
                 done = await self._nav(page, lambda: final.first.click())
@@ -625,13 +628,14 @@ class Library:
                            + (f"(照会のエラー: {type(error).__name__})" if error else "")
                            + "。申込が完了している可能性があるので、やり直さずに get_library_status で確認してください。",
             }
-        return await (self.portal._run_once(op) if commit else self.portal._run(op))
+        return await (self.portal._run_commit(op, progress) if commit else self.portal._run(op))
 
 
     async def request_external(self, kind: str, fields: dict[str, str], pickup: str, phone: str, note: str,
                                color: bool, source: str, commit: bool) -> dict:
         """学外への依頼(取り寄せ=貸借・文献複写・購入依頼)。commit=False なら依頼内容確認画面まで進めて内容を返すだけ。"""
         spec = EXTERNAL[kind]
+        progress = {"sent": False}
 
         async def op():
             before = _request_count(parse_usage(await self._usage_html()), spec["section"]) if commit else None
@@ -698,6 +702,7 @@ class Library:
             # 送り先は「…exe.do」(予約依頼の決定は rsvexe.do)。送り先が分からないボタンは押さない
             if len(targets) != 1 or not all(re.fullmatch(r"\w+exe", t or "") for t in targets):
                 raise PortalError("確認画面の決定ボタンを特定できなかったため、申込を中止しました。サイトから操作してください。")
+            progress["sent"] = True
             done = None
             try:
                 done = await self._nav(page, lambda: final.first.click())
@@ -719,7 +724,7 @@ class Library:
                            + (f"(照会のエラー: {type(error).__name__})" if error else "")
                            + "。申込が完了している可能性があるので、やり直さずに get_library_status で確認してください。",
             }
-        return await (self.portal._run_once(op) if commit else self.portal._run(op))
+        return await (self.portal._run_commit(op, progress) if commit else self.portal._run(op))
 
 
 # 学外への依頼の種類ごとの画面(フォーム名・受取館の欄・利用状況の見出し)

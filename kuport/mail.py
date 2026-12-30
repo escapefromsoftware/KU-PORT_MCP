@@ -265,16 +265,24 @@ class Mail:
             return {"account": account, "folder": f["name"], "note": UNTRUSTED_NOTE, **data}
         return await self.portal._run(op)
 
-    async def _is_unread(self, account: str, folder_id: str, uid: int) -> bool:
-        """uid が未読か(未読だけの一覧を全ページ見る)。"""
+    async def _unread_page(self, account: str, folder_id: str, uid: int, first: int = 1) -> int | None:
+        """uid が未読なら、未読だけの一覧で見つかったページ番号(1から)。未読でなければ None。
+        first のページから見て、なければ残りも全部見る(未読が多いフォルダで、一覧を何度も端から取らないため)。"""
+        async def look(page: int) -> tuple[bool, bool]:
+            data = await self._list(account, folder_id, page, 1000, True, None, False)
+            found = any(m["uid"] == uid and m["unread"] for m in data["mails"])
+            last = (page >= data["pages"]) if data["pages"] else len(data["mails"]) < 1000
+            return found, last or not data["mails"] or page >= 50
+
+        if first > 1 and (await look(first))[0]:
+            return first
         page = 1
         while True:
-            data = await self._list(account, folder_id, page, 1000, True, None, False)
-            if any(m["uid"] == uid and m["unread"] for m in data["mails"]):
-                return True
-            last = (page >= data["pages"]) if data["pages"] else len(data["mails"]) < 1000
-            if last or not data["mails"] or page >= 50:
-                return False
+            found, last = await look(page)
+            if found:
+                return page
+            if last:
+                return None
             page += 1
 
     async def read(self, account: str, folder: str, uid: int, mark_as_read: bool) -> dict:
@@ -282,7 +290,8 @@ class Mail:
             f = await self._folder(account, folder)
             folder_id = f["folder_id"]
             # 開く前に未読だったかを確かめておく(開くと既読になるため)
-            was_unread = await self._is_unread(account, folder_id, uid)
+            unread_page = await self._unread_page(account, folder_id, uid)
+            was_unread = unread_page is not None
             kept_unread = None
             failure: Exception | None = None
             try:
@@ -301,7 +310,7 @@ class Mail:
                 if was_unread and not mark_as_read:
                     async def restore() -> bool:
                         await self._call(account, "rmail_setunseen", {"f0": folder_id, "u0": str(uid), "actid": "rmail_setunseen"})
-                        return await self._is_unread(account, folder_id, uid)
+                        return await self._unread_page(account, folder_id, uid, unread_page) is not None
                     try:
                         kept_unread = await asyncio.shield(asyncio.ensure_future(restore()))
                     except asyncio.CancelledError:

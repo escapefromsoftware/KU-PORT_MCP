@@ -16,7 +16,7 @@ from urllib.parse import unquote_plus
 from bs4 import BeautifulSoup, Tag
 from playwright.async_api import Page
 
-from .portal import LOGGED_OUT_TEXT, NAV_TIMEOUT_MS, LoginRequired, Portal, PortalError, SessionLost
+from .portal import LOGGED_OUT_TEXT, NAV_TIMEOUT_MS, LoginRequired, NotSent, Portal, PortalError, SessionLost
 
 LIST_CODE = "Kmd011"
 UNANSWERED = "未回答"
@@ -29,9 +29,6 @@ UNSURE = ("「回答」を押しましたが、回答できたか確認できま
           "get_course_evaluations の pending で回答状況を確かめてください。")
 VERIFY_WAIT_S = 5
 
-
-class NotSent(PortalError):
-    """「回答」を押す前に止まった(何も送っていないことが確実な)失敗。確認からすぐやり直せる。"""
 
 # ------------------------------------------------------------------ 解析
 

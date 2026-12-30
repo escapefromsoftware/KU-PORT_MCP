@@ -18,7 +18,7 @@ Ku-Port には API がないため、Playwright で Microsoft Edge・Google Chro
 | `read_bulletin(title, tab?, nth?, group?, keyword?)` | 掲示の本文と添付ファイル名（古い掲示は自動で全件表示して探す。開くと既読になる） |
 | `download_bulletin_attachments(title, …)` | 掲示の添付ファイルを `downloads/` に保存 |
 | `get_class_changes` | 休講・補講・教室変更の掲示 |
-| `get_syllabus(course_code, name?, year?)` | シラバス（今学期の時間割になければ検索。その場合は授業名 `name` も渡す） |
+| `get_syllabus(course_code, name?, year?)` | シラバス（今学期の時間割になければ検索。その場合は授業名 `name` も渡す）。`year` を指定すると、時間割がその年度のものでなければ、その年度で検索する |
 | `search_syllabus(name?, teacher?, keyword?, year?, term?)` | シラバス検索（履修していない授業も） |
 | `get_vacant_rooms(date?, campus?, building?, floor?, from_time?, to_time?, min_minutes?, include_bookings?)` | 空き教室（教室利用状況）。指定した時間帯に `min_minutes` 分以上連続して空いている教室と、その空き時間帯。`campus`・`building`・`floor` で絞る（絞らないと件数が多い）。休講になった授業の教室は「授業あり」のままになる |
 
@@ -35,7 +35,7 @@ Ku-Port には API がないため、Playwright で Microsoft Edge・Google Chro
 | `get_student_profile(include_private?)` | 学籍情報（所属・学年・入学年度・習熟度調査・対面扱いの修得単位数）。住所・電話・保証人・口座・入試情報などは `include_private=True` のときだけ |
 | `get_health_checkup()` | 健康診断の結果と再検査の案内 |
 | `list_student_handbooks(year?)` | 学生便覧・学修便覧（大学の公開サイトの PDF）の一覧 |
-| `read_student_handbook(document, year?, keyword?, page?)` | 便覧の PDF を検索・読む（卒業・進級条件、履修登録、GPA、カリキュラム表など）。PDF と抜き出した文字は `downloads/handbook/` に保存して使い回す |
+| `read_student_handbook(document, year?, keyword?, page?)` | 便覧の PDF を検索・読む（卒業・進級条件、履修登録、GPA、カリキュラム表など）。PDF と抜き出した文字は `downloads/handbook/` に保存して使い回し、1週間たったら大学のサイトで差し替えられていないか確かめる（授業日程表も同じ） |
 | `get_daily_brief(date?, include_buses?)` | 1日のまとめ（その曜日の授業・時間割変更・バスと学習支援の予約・図書館の開館・ICT の停止予定）。授業が八王子と新宿にまたがる日は移動の向きとバスの便も付ける |
 
 ### Ku-LMS（課題・お知らせ・資料・レポート提出）
@@ -59,7 +59,7 @@ Ku-LMS も統合認証なので、Ku-Port と同じ ID・パスワード・ブ�
 `get_daily_brief` にも、3日以内に期限が来る Ku-LMS の課題（`lms_due_soon`）が入ります。
 大学のサーバーに負担をかけないよう、Ku-LMS へのリクエストは1件ずつ順番に送り、60 秒以内に読んだ講義の画面は使い回します（`KULMS_ASSIGNMENTS_CACHE_SECONDS` で変えられ、`0` で使い回さない）。学習支援センターの講義の画面は、`include_learning_support` を指定したときだけ開きます。
 資料の保存先は `.env` の `KULMS_SAVE_DIR` です（省略時は `downloads/lms/`）。Google ドライブ for desktop で同期している大学のドライブのフォルダ（例: `G:\マイドライブ\Ku-LMS`）にすると、保存した資料がそのまま大学のドライブに入ります。
-Google ドライブのリンク先は Ku-Port と同じブラウザのプロファイルで大学の Google アカウント（`@g.kogakuin.jp`）にログインして取り出します。ログインが切れているときは `.env` の `KULMS_GOOGLE_ACCOUNT` に書いたアカウントでログインし直し、書いていなければ Google のアカウント選択画面にある `@g.kogakuin.jp` のアカウントを選びます。Google ドキュメント形式のものは docx / pptx / xlsx に書き出して保存し、同じ名前・大きさのファイルがすでにあれば保存し直しません。`KULMS_MAX_FILE_MB`（既定 300）より大きいファイルと、オーナーがダウンロードを禁止しているファイルは、開くためのショートカット（.url）を置きます。
+Google ドライブのリンク先は Ku-Port と同じブラウザのプロファイルで大学の Google アカウント（`@g.kogakuin.jp`）にログインして取り出します。ログインが切れているときは `.env` の `KULMS_GOOGLE_ACCOUNT` に書いたアカウントでログインし直し、書いていなければ Google のアカウント選択画面にある `@g.kogakuin.jp` のアカウントを選びます。Google ドキュメント形式のものは docx / pptx / xlsx に書き出して保存し、同じ名前・大きさのファイルがすでにあれば保存し直しません。`KULMS_MAX_FILE_MB`（既定 300）より大きいファイルと、オーナーがダウンロードを禁止しているファイルは、開くためのショートカット（.url）を置きます。フォルダから一度に取り出すのは2段・100個までで、取り出さなかった分は `errors`（`get_lms_material` では `download_error`）に入ります。
 
 ### 変更の確認・カレンダー
 
@@ -143,6 +143,8 @@ Webプリントのログインは統合認証と同じ ID・パスワード（`.
 内容を確認して了承したら、同じ引数に `confirm_token` を付けてもう一度呼ぶと確定します（トークンは10分有効・1回限り）。
 確定ボタンを押した後は、エラーになっても自動ではやり直さず（二重予約を防ぐため）、予約照会で結果を確かめます。
 照会で確かめられなかったときは `status: "sent_unverified"` を返します。このときは同じ操作をやり直さず、予約照会・利用状況で確認してください。
+確定ボタンを押す前に止まったとき（満席、画面が開けない、確認したときと内容が違うなど）は、エラーに「まだ確定していません」と出ます。この場合はすぐに確認からやり直せます。それ以外は、二重の申込を防ぐため、同じ内容では10分間確定できません。
+バスと学習支援センターの予約は、確認画面に出ていた便・教員のままのときだけ確定します（同じ時刻の別の便には替えません）。
 
 蔵書検索・資料の詳細・開館カレンダー・お知らせはログイン不要なので、ブラウザを使わずに取得します（速く、他のクライアントとも競合しません）。
 図書館の**貸出延長**はまだ対応していません（借りている本がある状態の画面をまだ確認できていないため）。

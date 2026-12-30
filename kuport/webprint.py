@@ -14,12 +14,13 @@ import json
 import re
 import shutil
 import tempfile
+import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
 from playwright.async_api import Page
 
-from .portal import NAV_TIMEOUT_MS, LoginRequired, Portal, PortalError
+from .portal import NAV_TIMEOUT_MS, LoginRequired, NotSent, Portal, PortalError
 from .yoyaku import now_jst
 
 BASE = "https://print.ccs.kogakuin.ac.jp"
@@ -37,6 +38,9 @@ EXTENSIONS = {".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt", ".txt",
 COLORS = {"自動": "#pm_rdAuto", "白黒": "#pm_rdBW", "カラー": "#pm_rdColour"}
 DUPLEX = {"片面": "#pm_rdSimplex", "両面(長辺とじ)": "#pm_rdLongEdgeDuplex", "両面(短辺とじ)": "#pm_rdShortEdgeDuplex"}
 PAPERS = ("A4", "A3", "A5", "B4", "B5")
+# パスワードが違うまま送り続けてアカウントが止められないよう、この秒数の間にこの回数失敗したら、送るのをやめる
+LOGIN_FAILURES_MAX = 3
+LOGIN_FAILURES_WINDOW_S = 600.0
 
 
 def _job(fields: list[str], row: list) -> dict:
@@ -123,6 +127,7 @@ def _logged_in_url(url: str) -> bool:
 class WebPrint:
     def __init__(self, portal: Portal) -> None:
         self.portal = portal
+        self._login_failures: list[float] = []  # ログインに失敗した時刻
 
     async def _login(self) -> Page:
         page = await self.portal._start()
@@ -135,6 +140,12 @@ class WebPrint:
             return page
         if not (self.portal.user_id and self.portal.password):
             raise LoginRequired("Webプリントにログインするには .env に KUPORT_ID と KUPORT_PASSWORD を設定してください。")
+        now = time.monotonic()
+        self._login_failures = [t for t in self._login_failures if now - t < LOGIN_FAILURES_WINDOW_S]
+        if len(self._login_failures) >= LOGIN_FAILURES_MAX:
+            raise LoginRequired(
+                f"Webプリントのログインに続けて {LOGIN_FAILURES_MAX} 回失敗したため、しばらく({LOGIN_FAILURES_WINDOW_S / 60:.0f}分ほど)試しません。"
+                ".env の KUPORT_ID と KUPORT_PASSWORD を確かめ、直したら MCP クライアントを再起動してください。")
         if "/login" not in page.url.lower():
             await page.goto(LOGIN, wait_until="domcontentloaded")
         await page.fill("#Username", self.portal.user_id)
@@ -143,6 +154,7 @@ class WebPrint:
         try:
             await page.wait_for_url(_logged_in_url, timeout=20_000)
         except Exception:
+            self._login_failures.append(time.monotonic())
             message = ""
             try:
                 message = re.sub(r"\s+", " ", await page.locator(".ui-dialog:visible").first.inner_text())[:200]
@@ -152,6 +164,7 @@ class WebPrint:
                 "Webプリントにログインできませんでした" + (f"({message})" if message else "")
                 + "。ID・パスワード(統合認証と同じ)を確認してください。"
             ) from None
+        self._login_failures.clear()
         try:
             await page.wait_for_selector("#balance, #totalSheets", state="attached", timeout=8_000)
         except Exception:
@@ -240,6 +253,8 @@ class WebPrint:
         """Webプリントにファイルを送る。commit=False なら設定を確かめて内容を返すだけ(送らない)。
         commit=True のときは、ファイルを一度だけ読んで expected(確認段階の指紋)と同じか確かめ、その写しを送る
         (確認の後でファイルが書き換えられても、確認した中身だけを送るため)。"""
+        progress = {"sent": False}
+
         async def op():
             page = await self._login()
             printers = await self._printers(page)
@@ -266,18 +281,18 @@ class WebPrint:
 
             data = path.read_bytes()
             if expected is not None and fingerprint_bytes(data) != expected:
-                raise PortalError("確認した後でファイルの中身が変わったため、送信を中止しました。確認からやり直してください。")
+                raise PortalError("確認した後でファイルの中身が変わったため、送信を中止しました。")
             snapshot_dir = Path(tempfile.mkdtemp(prefix="kuport-webprint-"))
             snapshot = snapshot_dir / path.name
             snapshot.write_bytes(data)
             try:
-                return await self._send(page, snapshot, info, printer_value, color, duplex, paper, copies)
+                return await self._send(page, snapshot, info, printer_value, color, duplex, paper, copies, progress)
             finally:
                 shutil.rmtree(snapshot_dir, ignore_errors=True)
-        return await (self.portal._run_once(op) if commit else self.portal._run(op))
+        return await (self.portal._run_commit(op, progress) if commit else self.portal._run(op))
 
     async def _send(self, page: Page, path: Path, info: dict, printer_value: str, color: str, duplex: str,
-                    paper: str | None, copies: int) -> dict:
+                    paper: str | None, copies: int, progress: dict) -> dict:
             before = {j["job_id"] for j in await self._jobs(page)}
             started = now_jst() - timedelta(minutes=2)  # サーバーとの時計のずれを見込む
             await page.goto(UPLOAD, wait_until="domcontentloaded")
@@ -304,9 +319,17 @@ class WebPrint:
                 raise PortalError(f"印刷の設定を入れられませんでした({ok})。サイトから操作してください。")
             button = page.locator("#pm_btnPrint")
             if not await button.count() or not await button.is_enabled():
-                return {"status": "failed", "job": info, "message": "プリントボタンを押せませんでした(何も送っていません)。"}
+                raise PortalError("プリントボタンを押せませんでした。")
             response: dict = {"Success": None}
             clicked = False
+            posts: list[str] = []  # ボタンを押した後に出た送信。押す操作がエラーになっても、送れていれば「送っていない」とは言わない
+
+            def on_request(request) -> None:
+                if request.method == "POST" and "/WebPrint/" in request.url:
+                    posts.append(request.url)
+
+            page.on("request", on_request)
+            progress["sent"] = True
             try:
                 async with page.expect_response(
                     lambda r: "/WebPrint/Print" in r.url and r.request.method == "POST", timeout=NAV_TIMEOUT_MS * 4
@@ -316,15 +339,18 @@ class WebPrint:
                 body = await (await info_res.value).json()
                 response = body if isinstance(body, dict) else {"Success": None}
             except Exception as e:
-                if not clicked:
-                    return {"status": "failed", "job": info,
-                            "message": f"プリントボタンを押せませんでした(何も送っていません): {type(e).__name__}"}
-                response = {"Success": None, "error": type(e).__name__}
                 await asyncio.sleep(5)  # 大きなファイルの送信が続いている可能性があるので、すぐには画面を離れない
+                if not clicked and not posts:
+                    progress["sent"] = False
+                    raise PortalError(f"プリントボタンを押せませんでした: {type(e).__name__}") from e
+                response = {"Success": None, "error": type(e).__name__}
+            finally:
+                page.remove_listener("request", on_request)
             if response.get("Success") is False and not response.get("instanceID"):
                 # サーバーがはっきり断った(ファイル形式・大きさなど)ときだけ失敗とする
-                return {"status": "failed", "job": info,
-                        "message": response.get("Message") or response.get("ErrorMessage") or "送信を受け付けませんでした。"}
+                reason = response.get("Message") or response.get("ErrorMessage") or "理由の表示はありません"
+                raise NotSent(f"Webプリントに断られたため、ジョブは作られていません: {reason}\n"
+                              "直してから、confirm_token なしで呼び直して、確認からやり直してください。")
 
             def created_after(job: dict) -> bool:
                 try:
@@ -364,6 +390,8 @@ class WebPrint:
 
     async def cancel(self, job_id: int, commit: bool, expected: dict | None = None) -> dict:
         """expected は確認段階のジョブ(名前・作成日時)。確定時にこれと違えば中止する。"""
+        progress = {"sent": False}
+
         async def op():
             page = await self._login()
             await page.goto(JOBS, wait_until="domcontentloaded")
@@ -378,7 +406,7 @@ class WebPrint:
                 return {"status": "preview", "job": target,
                         "_pinned": {"name": target["name"], "created": target["created"]}}
             if expected is not None and (target["name"], target["created"]) != (expected.get("name"), expected.get("created")):
-                raise PortalError("このジョブ番号の内容が確認したときと違うため、取り消しを中止しました。確認からやり直してください。")
+                raise PortalError("このジョブ番号の内容が確認したときと違うため、取り消しを中止しました。")
 
             # 画面の行にはジョブ ID(td の uniqueid)があるので、それで行を選ぶ。チェック →「キャンセル」→「はい」
             await self.portal._settle(page, 8_000)
@@ -402,6 +430,7 @@ class WebPrint:
             dialog_text = re.sub(r"\s+", " ", await page.locator(".ui-dialog:visible").first.inner_text())
             if target["name"] not in dialog_text:
                 raise PortalError("確認画面のジョブ名が違うため、取り消しを中止しました。")
+            progress["sent"] = True
             await yes.first.click()
             after = None
             for _ in range(10):
@@ -414,4 +443,4 @@ class WebPrint:
                     return {"status": "cancelled", "job": after}
             return {"status": "sent_unverified", "job": after or target,
                     "message": "キャンセルを送りましたが、一覧ではまだ取り消されていません。get_webprint_status で確認してください。"}
-        return await (self.portal._run_once(op) if commit else self.portal._run(op))
+        return await (self.portal._run_commit(op, progress) if commit else self.portal._run(op))

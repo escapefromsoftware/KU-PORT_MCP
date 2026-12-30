@@ -15,6 +15,7 @@ import unicodedata
 from collections import Counter
 from datetime import date, datetime, time, timedelta, timezone
 from pathlib import Path
+from time import monotonic
 
 from . import handbook
 from .portal import PortalError
@@ -199,43 +200,52 @@ def check_class_days(days: dict[date, dict] | None, quarters: dict[int, dict[str
     return True
 
 
-_MEMORY: dict[tuple[Path, int], dict[date, dict]] = {}
+# (CACHE_DIR, year) → (いつまで使うか(monotonic), 授業日 or None)
+_MEMORY: dict[tuple[Path, int], tuple[float, dict[date, dict] | None]] = {}
 
 
 async def class_days(year: int) -> dict[date, dict] | None:
-    """year 年度の授業日(読めないときは None)。読めた結果は保存して使い回す。"""
+    """year 年度の授業日(読めないときは None)。読めた結果は保存して使い回し、日がたったら日程表を確かめ直す。"""
     import asyncio
 
     key = (handbook.CACHE_DIR, year)
-    if key in _MEMORY:
-        return _MEMORY[key]
     quarters = await handbook.quarter_dates(year)
     if quarters is None:
         return None
+    # クォーターの日付が変わっていたら(日程表の差し替え)、覚えている授業日は使わない
+    mem = _MEMORY.get(key)
+    if mem is not None and monotonic() < mem[0] and (mem[1] is None or check_class_days(mem[1], quarters)):
+        return mem[1]
+
+    def remember(days: dict[date, dict] | None, until: float) -> dict[date, dict] | None:
+        _MEMORY[key] = (until, days)
+        return days
+
     cache = handbook.CACHE_DIR / f"class_days_{year}_v{CACHE_VERSION}.json"
+    old = None
     try:
         days = {date.fromisoformat(k): v for k, v in json.loads(cache.read_text(encoding="utf-8")).items()}
         if check_class_days(days, quarters):
-            _MEMORY[key] = days
-            return days
+            old = days
+            if not handbook.is_stale(cache):
+                return remember(days, handbook.fresh_until(cache))
     except (OSError, ValueError, TypeError, AttributeError, KeyError):
         pass
+    retry = monotonic() + handbook.RETRY_S
     try:
         item = handbook.pick((await handbook.list_handbooks(year))["items"], f"{year}年度授業日程表")
         await handbook.pages_of(item)  # PDF を保存させる
-        pdf = handbook.pdf_path(item)
-        if not pdf.exists():
-            return None
-        days = await asyncio.to_thread(lambda: read_class_days(*read_page(pdf), year))
     except PortalError:
-        return None
+        return remember(old, retry)  # 確かめられなかっただけなら、前に読めたものを使う
+    pdf = handbook.pdf_path(item)
+    try:
+        days = await asyncio.to_thread(lambda: read_class_days(*read_page(pdf), year))
     except Exception:
-        return None  # 表の作りが変わったなど
+        days = None  # 表の作りが変わったなど
     if not check_class_days(days, quarters):
-        return None
+        return remember(None, retry)
     handbook._write_atomic(cache, json.dumps({d.isoformat(): v for d, v in days.items()}, ensure_ascii=False).encode("utf-8"))
-    _MEMORY[key] = days
-    return days
+    return remember(days, monotonic() + handbook.CACHE_TTL_S)
 
 
 # ------------------------------------------------------------------ カレンダー(.ics)
