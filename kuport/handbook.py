@@ -2,6 +2,8 @@
 
 - 一覧は https://www.kogakuin.ac.jp/student/syllabus_binran/ の年度別ページから PDF のリンクを集める(ログイン不要)。
 - PDF は downloads/handbook/ に保存し、抜き出した文字もページごとに .json で保存して使い回す(1冊の抽出に数秒かかるため)。
+- 大学が PDF を差し替えることがあるので、使うときに前の確認から CACHE_TTL_S 以上たっていれば、変わっていないかを確かめる
+  (変わっていなければ中身は受け取らない。確かめられなければ保存済みのものを使う)。
 """
 
 from __future__ import annotations
@@ -9,7 +11,9 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import time
 import unicodedata
+import urllib.error
 import urllib.parse
 import uuid
 import urllib.request
@@ -24,15 +28,36 @@ INDEX = BASE + "binran.html"
 CACHE_DIR = ROOT / "downloads" / "handbook"
 USER_AGENT = "Mozilla/5.0 (compatible; KU-PORT-MCP)"
 MAX_PDF_BYTES = 60 * 1024 * 1024
+CACHE_TTL_S = 7 * 24 * 3600.0
+# 確かめられなかった・読めなかったときに、次に大学のサイトへ取りに行くまでの時間
+RETRY_S = 3600.0
+# 更新を確かめられなかった PDF → 次に試してよい時刻(monotonic)
+_REFRESH_RETRY: dict[Path, float] = {}
+
+
+def _fetch(url: str, modified: str | None = None) -> tuple[bytes | None, str | None]:
+    """url の (中身, Last-Modified)。modified(前回の Last-Modified)から変わっていなければ、中身は None。"""
+    headers = {"User-Agent": USER_AGENT, **({"If-Modified-Since": modified} if modified else {})}
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=60) as res:
+            data = res.read(MAX_PDF_BYTES + 1)
+            modified = res.headers.get("Last-Modified")
+    except urllib.error.HTTPError as e:
+        if e.code == 304 and modified:
+            return None, modified
+        raise
+    if len(data) > MAX_PDF_BYTES:
+        raise PortalError(f"ファイルが大きすぎます: {url}")
+    return data, modified
 
 
 def _get(url: str) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=60) as res:
-        data = res.read(MAX_PDF_BYTES + 1)
-    if len(data) > MAX_PDF_BYTES:
-        raise PortalError(f"ファイルが大きすぎます: {url}")
-    return data
+    return _fetch(url)[0]
+
+
+def is_stale(path: Path) -> bool:
+    """保存したファイルが、確かめ直す時期を過ぎているか。"""
+    return time.time() - path.stat().st_mtime > CACHE_TTL_S
 
 
 async def _get_text(url: str) -> str:
@@ -121,25 +146,63 @@ def pdf_path(item: dict) -> Path:
     return CACHE_DIR / (re.sub(r"[^\w.-]", "_", path) or "handbook.pdf")
 
 
+def _save_modified(pdf: Path, modified: str | None) -> None:
+    """PDF の Last-Modified を隣に控える(次に確かめるときに、サーバーへそのまま送り返す)。"""
+    note = pdf.with_suffix(".modified")
+    if modified:
+        _write_atomic(note, modified.encode("ascii", "ignore"))
+    else:
+        note.unlink(missing_ok=True)
+
+
+async def _refresh(url: str, pdf: Path, cache: Path) -> list[str] | None:
+    """大学のサイトの PDF が変わっていれば、保存済みのものを入れ替えて新しい文字を返す。変わっていないか、確かめられなければ None。"""
+    new = pdf.with_name(f"{pdf.stem}.{uuid.uuid4().hex[:8]}.new.pdf")
+    try:
+        note = pdf.with_suffix(".modified")
+        known = note.read_text(encoding="ascii").strip() if pdf.exists() and note.exists() else None
+        data, modified = await asyncio.to_thread(_fetch, url, known)
+        if data is None or (pdf.exists() and data == pdf.read_bytes()):
+            _save_modified(pdf, modified)
+            cache.touch()
+            return None
+        # 新しいほうを読めると確かめてから入れ替える
+        new.write_bytes(data)
+        pages = await asyncio.to_thread(_extract, new)
+        new.replace(pdf)
+        _save_modified(pdf, modified)
+        _write_atomic(cache, json.dumps(pages, ensure_ascii=False).encode("utf-8"))
+        return pages
+    except Exception:
+        _REFRESH_RETRY[pdf] = time.monotonic() + RETRY_S
+        return None
+    finally:
+        new.unlink(missing_ok=True)
+
+
 async def pages_of(item: dict) -> list[str]:
-    """PDF の各ページの文字(保存済みならそれを使う)。"""
+    """PDF の各ページの文字(保存済みならそれを使う。前の確認から日がたっていれば、差し替えられていないか確かめる)。"""
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     pdf = pdf_path(item)
     cache = pdf.with_suffix(".json")
     if cache.exists():
         try:
-            return json.loads(cache.read_text(encoding="utf-8"))
+            pages = json.loads(cache.read_text(encoding="utf-8"))
+            if is_stale(cache) and time.monotonic() >= _REFRESH_RETRY.get(pdf, 0.0):
+                return await _refresh(item["url"], pdf, cache) or pages
+            return pages
         except (OSError, ValueError):
             cache.unlink(missing_ok=True)  # 壊れていたら作り直す
     for attempt in range(2):
         if not pdf.exists():
             try:
-                data = await asyncio.to_thread(_get, item["url"])
+                data, modified = await asyncio.to_thread(_fetch, item["url"])
             except PortalError:
                 raise
             except Exception as e:
                 raise PortalError(f"便覧の PDF を取得できませんでした: {type(e).__name__}: {e}") from e
             _write_atomic(pdf, data)
+            _save_modified(pdf, modified)
         try:
             pages = await asyncio.to_thread(_extract, pdf)
             break
@@ -195,9 +258,8 @@ _QUARTER_RESULTS = [
     (3, r"3Q\s*科目成績発表", 11, False),
     (4, r"4Q[・･\s]*後期\s*科目成績発表", 3, True),
 ]
-# (CACHE_DIR, year) → (取得時刻, dates or None)。未公開・解析失敗(None)時に毎回大学サイトへ取りに行かないためのメモリキャッシュ
+# (CACHE_DIR, year) → (いつまで使うか(monotonic), dates or None)。未公開・解析失敗(None)のときも、毎回大学サイトへ取りに行かないように覚える
 _QUARTER_CACHE: dict[tuple[Path, int], tuple[float, dict[int, dict[str, str]] | None]] = {}
-_QUARTER_MISS_TTL_S = 3600.0
 
 
 def _marked_day(flat: str, pattern: str, year: int, month: int):
@@ -256,24 +318,28 @@ def _valid_quarter_dates(raw: object) -> dict[int, dict[str, str]] | None:
     return out
 
 
-async def quarter_dates(year: int) -> dict[int, dict[str, str]] | None:
-    """year 年度の授業日程表(大学の公開サイトの PDF)から各クォーターの日付を読む。読めた結果は保存して使い回す。
-    日程表がまだない・読めないときは None。"""
-    import time
+def fresh_until(path: Path) -> float:
+    """保存したファイルを、確かめ直さずに使ってよい期限(monotonic)。"""
+    return time.monotonic() + CACHE_TTL_S - (time.time() - path.stat().st_mtime)
 
+
+async def quarter_dates(year: int) -> dict[int, dict[str, str]] | None:
+    """year 年度の授業日程表(大学の公開サイトの PDF)から各クォーターの日付を読む。読めた結果は保存して使い回し、
+    日がたったら日程表を確かめ直す。日程表がまだない・読めないときは None。"""
     key = (CACHE_DIR, year)
-    now = time.monotonic()
     mem = _QUARTER_CACHE.get(key)
-    if mem is not None and (mem[1] is not None or now - mem[0] < _QUARTER_MISS_TTL_S):
+    if mem is not None and time.monotonic() < mem[0]:
         return mem[1]
     cache = CACHE_DIR / f"quarters_{year}.json"
+    old = None
     if cache.exists():
         try:
-            loaded = _valid_quarter_dates(json.loads(cache.read_text(encoding="utf-8")))
-            if loaded is not None:
-                _QUARTER_CACHE[key] = (now, loaded)
-                return loaded
-            cache.unlink(missing_ok=True)
+            old = _valid_quarter_dates(json.loads(cache.read_text(encoding="utf-8")))
+            if old is None:
+                cache.unlink(missing_ok=True)
+            elif not is_stale(cache):
+                _QUARTER_CACHE[key] = (fresh_until(cache), old)
+                return old
         except (OSError, ValueError, TypeError, AttributeError):
             cache.unlink(missing_ok=True)
     try:
@@ -281,11 +347,12 @@ async def quarter_dates(year: int) -> dict[int, dict[str, str]] | None:
         item = pick(listing["items"], f"{year}年度授業日程表")
         pages = await pages_of(item)
     except PortalError:
-        _QUARTER_CACHE[key] = (now, None)
-        return None
+        # 確かめられなかっただけなら、前に読めた日付を使う
+        _QUARTER_CACHE[key] = (time.monotonic() + RETRY_S, old)
+        return old
     dates = parse_quarter_dates("\n".join(pages), year)
     if dates is not None:
         CACHE_DIR.mkdir(parents=True, exist_ok=True)
         _write_atomic(cache, json.dumps(dates, ensure_ascii=False).encode("utf-8"))
-    _QUARTER_CACHE[key] = (now, dates)
+    _QUARTER_CACHE[key] = (time.monotonic() + (RETRY_S if dates is None else CACHE_TTL_S), dates)
     return dates

@@ -4,7 +4,8 @@ Ku-LMS の資料の多くは、教員の Google ドライブへのリンク(外�
 (工学院 Google Workspace)でログインしたブラウザ(Ku-Port と同じプロファイル)の Cookie を使って取り出す。
 - ドライブのファイル(/file/d/ID)… drive.usercontent.google.com/download で本体を取る
 - Google ドキュメント・スライド・スプレッドシート … Office 形式(docx/pptx/xlsx)に書き出して取る
-- フォルダ(/drive/folders/ID)… embeddedfolderview で中身の一覧を読み、ファイルを1つずつ取る(サブフォルダは2段まで)
+- フォルダ(/drive/folders/ID)… embeddedfolderview で中身の一覧を読み、ファイルを1つずつ取る(サブフォルダは2段まで。
+  深すぎる・多すぎて取らなかったものは、エラーとして返す)
 ログインが切れていたら、アカウント名(メールアドレス)を入れて統合認証(SAML)に進むところまで自動で行う。
 """
 
@@ -244,6 +245,8 @@ class Drive:
                     return await self._doc(kind, file_id, dest_dir, fallback)
                 except LoginRequired:
                     raise
+                except TooLarge as e:
+                    return self._shortcut(file_id, dest_dir, fallback, f"{e} と大きいため、取り出さずにショートカットを置いた")
                 except PortalError:
                     pass
             if re.search(r"権限がオーナーから付与されていません|オーナーと編集者だけ|download this file|ダウンロードできません", text):
@@ -278,14 +281,24 @@ class Drive:
             r'<div class="flip-entry-title">([^<]*)</div>', text)
         if not entries and "flip-entry" not in text:
             raise PortalError("Google ドライブのフォルダの中身を読めませんでした(共有されていない可能性があります)。")
-        for entry_id, href, title in entries:
+        for i, (entry_id, href, title) in enumerate(entries):
             if len(out) >= FOLDER_MAX_FILES:
+                # 黙って打ち切ると、全部保存できたように見えてしまう
+                left = [htmlmod.unescape(t) for _, _, t in entries[i:]]
+                out.append({"name": dest_dir.name, "error":
+                            f"一度に取り出すのは {FOLDER_MAX_FILES} 個までなので、このフォルダの残り {len(left)} 件は取り出していません"
+                            f"({'、'.join(left[:5])}{' など' if len(left) > 5 else ''})。ブラウザで開いてください: "
+                            f"https://drive.google.com/drive/folders/{folder_id}"})
                 return
             href, title = htmlmod.unescape(href), htmlmod.unescape(title)
             try:
                 if FOLDER_RE.search(href):
                     if depth < FOLDER_DEPTH:
                         await self._folder(entry_id, dest_dir / safe_name(title), depth + 1, out)
+                    else:
+                        out.append({"name": title, "error":
+                                    "フォルダの階層が深いため、中身を取り出していません。必要なら save_lms_link にこの URL を渡してください: "
+                                    f"https://drive.google.com/drive/folders/{entry_id}"})
                 elif m := DOCS_RE.search(href):
                     out.append(await self._file(m.group(2), dest_dir, title, doc_kind=m.group(1)))
                 else:

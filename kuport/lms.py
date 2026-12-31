@@ -16,7 +16,7 @@
   資料の中身は「外部資料」(URL)か、Ku-LMS に置かれたファイルで、ファイルは KLPF の教材一括オープン機能と同じ
   /lms/srcsSrcl/downloadFile などにフォームを送って取り出す。
 - レポートの提出は、提出画面のフォーム(rptc_form)に回答・ファイル・コメントを入れて送る。テスト・アンケートは
-  開くと実施が始まることがあるので、このファイルでは開かない。
+  資料と同じようには開かない(テストの開始・解答・提出は kuport/quiz.py が、確認の上で行う)。
 """
 
 from __future__ import annotations
@@ -28,18 +28,20 @@ import json
 import mimetypes
 import re
 import time
+import unicodedata
 import urllib.parse
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from pathlib import Path
 import os
 from urllib.parse import parse_qs, urlsplit
 
 from bs4 import BeautifulSoup, Tag
-from playwright.async_api import Page
+from playwright.async_api import APIRequestContext, Page
 
 from . import handbook
 from .gdrive import Drive, download_name, is_drive_url, safe_name, save_bytes
-from .portal import NAV_TIMEOUT_MS, ROOT, LoginRequired, Portal, PortalError, manual_login_instructions
+from .portal import NAV_TIMEOUT_MS, ROOT, LoginRequired, NotSent, Portal, PortalError, manual_login_instructions
 from .webprint import fingerprint_bytes
 from .yoyaku import now_jst
 
@@ -67,16 +69,37 @@ TERM_QUARTERS = {"1Q": {1}, "2Q": {2}, "3Q": {3}, "4Q": {4}, "前期": {1, 2}, "
 QUARTER_LEAD = timedelta(days=14)  # 授業開始の2週間前から、そのクォーターの講義も開く
 FULL_SCAN_EVERY = timedelta(days=7)  # これより前にすべての講義を開いたきりなら、もう一度すべて開く
 STATE_PATH = ROOT / "downloads" / "lms_assignments_state.json"
-ASSIGNMENTS_CACHE_SECONDS = 60  # 課題一覧を続けて呼ばれたときに使い回す秒数(KULMS_ASSIGNMENTS_CACHE_SECONDS で変更)
+ASSIGNMENTS_CACHE_SECONDS = 60  # 課題一覧・講義の画面を続けて読むときに使い回す秒数(KULMS_ASSIGNMENTS_CACHE_SECONDS で変更)
+SESSION_KEEP_SECONDS = 1800  # ブラウザを閉じた後も、ログイン済みのセッションを使い回す秒数(KULMS_SESSION_KEEP_SECONDS で変更)
+COURSE_PATH = "/lms/homeHoml/linkKougi"
+MATERIAL_PATH = "/lms/corsColl/linkKyozaiTitle"
+VERIFY_WAIT_S = 2.0  # レポートの提出後、画面が変わっていなければこの秒数だけ待ってもう1回見る
 _monotonic = time.monotonic  # 控えの経過時間を測る時計(テストで差し替える)
 
 
-def assignments_cache_seconds() -> float:
-    raw = os.getenv("KULMS_ASSIGNMENTS_CACHE_SECONDS", "").strip()
+def _env_seconds(name: str, default: float) -> float:
+    raw = os.getenv(name, "").strip()
     try:
-        return max(0.0, float(raw)) if raw else ASSIGNMENTS_CACHE_SECONDS
+        return max(0.0, float(raw)) if raw else default
     except ValueError:
-        return ASSIGNMENTS_CACHE_SECONDS
+        return default
+
+
+def assignments_cache_seconds() -> float:
+    return _env_seconds("KULMS_ASSIGNMENTS_CACHE_SECONDS", ASSIGNMENTS_CACHE_SECONDS)
+
+
+def session_keep_seconds() -> float:
+    return _env_seconds("KULMS_SESSION_KEEP_SECONDS", SESSION_KEEP_SECONDS)
+
+
+@dataclass
+class _KeptSession:
+    """ブラウザを閉じた後も使い回す Ku-LMS のセッション。メモリの中だけに置き、ファイルには書かない。"""
+    sid: str
+    cookies: list[dict]
+    user_agent: str
+    http: APIRequestContext | None = None  # 最初に使うときに作る。portal.close() で閉じたら None に戻す
 
 
 def save_root() -> Path:
@@ -592,8 +615,64 @@ class _NotOpenable(PortalError):
 
 
 def _not_openable(material_id: str, kind: str) -> PortalError:
+    if MATERIAL_TYPES.get(kind) == "テスト":
+        return _NotOpenable(f"{material_id} はテストです。このツールでは開きません。受けるときは start_lms_quiz を使ってください"
+                            "(始める前に、制限時間や再受験の可否を確認します)。")
     return _NotOpenable(f"{material_id} は{MATERIAL_TYPES.get(kind, 'テスト・アンケートなど')}です。開くと実施が始まることがあるので、"
                         "このツールでは開きません。Ku-LMS の画面で利用者が開いてください。")
+
+
+def _same_text(value: str | None) -> str:
+    """改行コードと Unicode の表現だけを揃え、字下げや改行の位置は維持する。"""
+    return unicodedata.normalize("NFC", value or "").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _is_done(status: str | None) -> bool:
+    return bool(status) and status.startswith(DONE_STATUSES)
+
+
+def report_state(info: dict) -> dict:
+    """レポートの画面(parse_report)から、いま Ku-LMS に出ている内容を取り出す。
+    確認してから確定するまでに変わっていないかと、提出で変わったかを比べるのに使う。"""
+    status = info["status"]
+    return {
+        "files": [[name, fid] for name, fid in zip(info["existing_files"], info["existing_file_ids"])],
+        "answer": _same_text(info["current_answer"]),
+        "comment": _same_text(info["current_comment"]),
+        "period": info["period"],
+        "deadline": info["deadline"],
+        "correction": info["correction"],
+        # 確認画面を開いただけで「未参照」が「未提出」になることがある。
+        "status": "未提出" if status == "未参照" else status,
+        "done": _is_done(status),
+    }
+
+
+def judge_submission(before: dict, after_info: dict, names: list[str], replace: bool, answer: str | None,
+                     comment: str | None) -> tuple[bool | None, str]:
+    """提出後に開き直した画面から (提出できたか, 理由) を決める。送った内容がそのまま出ていて「提出済」なら True、
+    提出前と何も変わっていなければ False、どちらとも言えなければ None。"""
+    after = report_state(after_info)
+    missing = []
+    if names:
+        wanted = names if replace else [name for name, _ in before["files"]] + names
+        old_ids = {fid for _, fid in before["files"]}
+        ids = [fid for _, fid in after["files"]]
+        if sorted(map(_same_text, wanted)) != sorted(_same_text(name) for name, _ in after["files"]):
+            missing.append("ファイル")
+        elif replace and (None in ids or old_ids & set(ids)):
+            missing.append("ファイル")  # 同じ名前でも、前に出したファイルのままなら置き換わっていない
+    if answer is not None and after["answer"] != _same_text(answer):
+        missing.append("回答")
+    if not missing and after["done"]:
+        if comment is not None and after["comment"] != _same_text(comment):
+            return None, "送ったファイル・回答は出ていますが、コメントは画面で確かめられませんでした。"
+        return True, "提出後の画面に、送った内容がそのまま出ています。"
+    if missing and after == before:
+        return False, "提出後の画面が、提出前と変わっていません。"
+    if missing:
+        return None, f"提出後の画面の{'・'.join(missing)}が、送った内容と一致しません。"
+    return None, f"送った内容は出ていますが、状況が「{after_info['status']}」です。"
 
 
 def check_upload(file_path: str) -> Path:
@@ -628,6 +707,66 @@ class Lms:
         self.assignments_info: dict = {}  # 最後の assignments() をどう集めたか
         # (課題一覧, assignments_info, ブラウザ起動時刻, 取った時刻)。続けて条件を変えて呼ばれたとき用の短い間の控え
         self._assignments_cache: tuple[list[dict], dict, float, float] | None = None
+        self._assignments_with_support = False  # 控えの課題一覧に、学習支援センターの講義も入っているか
+        self._crawled_at: float | None = None  # 最後の巡回で使った講義の画面のうち、いちばん古いものを取った時刻
+        # 講義 ID → (解析した講義の画面, 取った時刻)。課題一覧・変更の確認・資料の一括保存が続けて同じ画面を読むとき用
+        self._pages: dict[str, tuple[dict, float]] = {}
+        # (SID, 講義 ID, 画面の HTML, 取った時刻)。Ku-LMS は「いま開いている講義」をセッションに1つだけ持つ。
+        # 同じ講義の教材を続けて開くときは、講義の画面を開き直さない(同じ理由で、講義の画面を並列に取ってはいけない)
+        self._at_course: tuple[str | None, str, str, float] | None = None
+        self._kept: _KeptSession | None = None
+        self._last_ok = 0.0  # Ku-LMS が最後に正常に応えた時刻
+        hooks = getattr(portal, "before_close", None)
+        if hooks is not None:
+            hooks.append(self._keep_session)
+
+    async def _keep_session(self) -> None:
+        """ブラウザを閉じる直前に、ログイン済みの Cookie と SID を控える。次の呼び出しで起動と統合認証を省ける。"""
+        kept, self._kept = self._kept, None  # 途中で失敗したら控えなし(次はログインし直す)にする
+        if session_keep_seconds() <= 0:
+            return
+        if kept is not None:
+            if kept.http is not None:
+                kept.cookies = (await kept.http.storage_state())["cookies"]
+                kept.http = None
+            self._kept = kept
+            return
+        sid, page = self._cached_sid(), self.portal._page
+        if not sid or page is None or page.is_closed():
+            return
+        keys = ("name", "value", "domain", "path", "expires", "httpOnly", "secure", "sameSite")
+        cookies = [{k: c[k] for k in keys if k in c} for c in await page.context.cookies(TOP_URL)]
+        self._kept = _KeptSession(sid, cookies, await page.evaluate("navigator.userAgent"))
+        self._sid_cache = None
+
+    def _forget_session(self) -> None:
+        self._sid_cache = self._kept = self._at_course = None
+
+    def _current_sid(self) -> str | None:
+        """今使っているセッションの SID(ブラウザのもの、なければ控えたもの)。切れて忘れた後は None。"""
+        return self._cached_sid() or (self._kept.sid if self._kept else None)
+
+    async def _sender(self, sid: str) -> APIRequestContext:
+        """sid のセッションの Cookie を持つ HTTP の送り手。"""
+        kept = self._kept
+        if kept is not None and kept.sid == sid:
+            if kept.http is None:
+                kept.http = await self.portal.http_context(kept.cookies, kept.user_agent)
+            return kept.http
+        return (await self.portal._start()).context.request
+
+    async def _session(self) -> tuple[str, APIRequestContext]:
+        """直接 HTTP を送るための (SID, 送り手)。開いているブラウザ → 控えたセッション → ログイン の順に使う。"""
+        if self._cached_sid() is None and self._kept is not None:
+            if _monotonic() - self._last_ok < session_keep_seconds():
+                return self._kept.sid, await self._sender(self._kept.sid)
+            self._forget_session()  # 長く空いたので、切れているかもしれないものは使わない
+        page = await self.portal._start()
+        sid = self._cached_sid()  # ブラウザを起動し直したときは None になる
+        if not sid:
+            page = await self._sso_login()
+            sid = self._sid(page)
+        return sid, page.context.request
 
     def _cached_sid(self) -> str | None:
         if self._sid_cache and self._sid_cache[1] == self.portal._started_at:
@@ -636,6 +775,8 @@ class Lms:
 
     def _set_sid(self, sid: str) -> str:
         self._sid_cache = (sid, self.portal._started_at)
+        self._kept = None
+        self._last_ok = _monotonic()
         return sid
 
     @staticmethod
@@ -673,9 +814,24 @@ class Lms:
                 await self.portal._goto_top(for_menu=True, force=True)  # Ku-Port 経由で SECIOSS にログインしてから、もう一度開く
         raise LoginRequired(f"Ku-LMS にログインできませんでした(現在: {page.url})。" + manual_login_instructions())
 
+    async def _hand_over(self, page: Page) -> None:
+        """控えたセッションがあれば、開き直したブラウザに Cookie を渡して引き継ぐ(統合認証をやり直さずに済む)。
+        使えるかどうかは、このあと _logged_in_page がホームを開いて確かめる。"""
+        kept = self._kept
+        if kept is None or self._cached_sid() or _monotonic() - self._last_ok >= session_keep_seconds():
+            return
+        try:
+            cookies = (await kept.http.storage_state())["cookies"] if kept.http else kept.cookies
+            await page.context.add_cookies(cookies)
+        except Exception:
+            return  # 渡せなければ、これまでどおりログインし直す
+        self._kept, self._sid_cache = None, (kept.sid, self.portal._started_at)
+
     async def _logged_in_page(self) -> Page:
         """Ku-LMS にログインしたページを返す。既存の SID が生きていれば SSO をやり直さない。"""
         page = await self.portal._start()
+        self._at_course = None
+        await self._hand_over(page)
         sid = self._cached_sid()
         if sid:
             # 古い URL・DOM だけでは SID が有効か分からない。すでに LMS にいても、
@@ -694,20 +850,19 @@ class Lms:
                        timeout: int = NAV_TIMEOUT_MS, relogin: bool = True) -> tuple[str, str]:
         """ブラウザと同じ Cookie・SID で Ku-LMS に直接 HTTP リクエストを送る。セッション切れなら1回ログインし直す
         (relogin=False ならログインし直さず、SID を忘れて PortalError にする)。"""
-        page = await self.portal._start()
+        if path not in (COURSE_PATH, MATERIAL_PATH):
+            self._at_course = None  # ほかの画面に移るので、「いま開いている講義」は当てにしない
         for attempt in range(2 if relogin else 1):
-            sid = self._cached_sid()
-            if not sid:
-                page = await self._sso_login()
-                sid = self._sid(page)
+            sid, http = await self._session()
             url = f"{BASE}{path};SID={sid}"
             if method == "GET":
-                resp = await page.context.request.get(url, timeout=timeout)
+                resp = await http.get(url, timeout=timeout)
             else:
-                resp = await page.context.request.post(url, form=form or {}, timeout=timeout)
+                resp = await http.post(url, form=form or {}, timeout=timeout)
             if not self._is_lms_error(resp.url, resp.status):
+                self._last_ok = _monotonic()
                 return await resp.text(), resp.url
-            self._sid_cache = None
+            self._forget_session()
             if attempt == 1 or not relogin:
                 raise PortalError(f"Ku-LMS の画面を開けませんでした(HTTP {resp.status}, {resp.url.split(';')[0]})。")
         raise PortalError("Ku-LMS の画面を開けませんでした。")
@@ -721,7 +876,7 @@ class Lms:
             try:
                 html2, _ = await self._request(*second, timeout=timeout, relogin=False)
             except PortalError:
-                if attempt == 0 and self._cached_sid() is None:
+                if attempt == 0 and self._current_sid() is None:
                     continue  # セッション切れ(SID を忘れた)。次の1回目でログインし直す
                 raise
             return html1, html2
@@ -760,28 +915,33 @@ class Lms:
                 pass
         return await self.portal._content(page)
 
-    async def assignments(self, full_check: bool = False) -> list[dict]:
+    async def assignments(self, full_check: bool = False, include_learning_support: bool = False) -> list[dict]:
         """済んでいない課題。講義の画面を順に開いて集める(full_check=True なら「課題一覧」画面を読む)。
         どう集めたかは self.assignments_info に残す。
+        学習支援センターの自習用の講義は、include_learning_support=True のときだけ開く。
         直前(既定 60 秒以内、KULMS_ASSIGNMENTS_CACHE_SECONDS で変更。0 で使わない)に取った一覧があれば、それを返す
         (full_check=True のときは使わない。レポートを提出したら捨てる)。"""
         ttl = assignments_cache_seconds()
         cached = self._assignments_cache
-        if not full_check and ttl > 0 and cached and cached[2] == self.portal._started_at:
+        if not full_check and ttl > 0 and cached and cached[2] == self.portal._started_at \
+                and (self._assignments_with_support or not include_learning_support):
             age = _monotonic() - cached[3]
             if 0 <= age < ttl:
                 self.assignments_info = {**cached[1], "cached": True, "cache_age_s": round(age, 1)}
                 return copy.deepcopy(cached[0])
-        items = await self._assignments_fresh(full_check)
-        self._assignments_cache = (copy.deepcopy(items), dict(self.assignments_info),
-                                   self.portal._started_at, _monotonic())
+        self._crawled_at = None
+        items = await self._assignments_fresh(full_check, include_learning_support)
+        # 使い回した講義の画面があれば、その画面を取った時刻から数える(古い内容を二重に延ばさない)
+        self._assignments_cache = (copy.deepcopy(items), dict(self.assignments_info), self.portal._started_at,
+                                   _monotonic() if self._crawled_at is None else self._crawled_at)
+        self._assignments_with_support = include_learning_support or self.assignments_info.get("source") != "courses"
         return items
 
-    async def _assignments_fresh(self, full_check: bool) -> list[dict]:
+    async def _assignments_fresh(self, full_check: bool, include_learning_support: bool) -> list[dict]:
         async def op():
             if not full_check:
                 try:
-                    return await self._crawl_assignments()
+                    return await self._crawl_assignments(include_learning_support)
                 except LoginRequired:
                     raise
                 except Exception as e:  # 講義の画面が読めなければ、遅いが確実な「課題一覧」画面に切り替える
@@ -843,7 +1003,7 @@ class Lms:
             "open_courses": sorted(keep),
         })
 
-    async def _crawl_assignments(self) -> list[dict]:
+    async def _crawl_assignments(self, include_learning_support: bool = False) -> list[dict]:
         """講義の画面を1つずつ開いて、済んでいない課題を集める。"""
         now = now_jst()
         year = academic_year(now.date())
@@ -871,11 +1031,18 @@ class Lms:
         courses = await self._fetch_courses()
         if not any(c.get("course_id") for c in courses):
             raise PortalError("Ku-LMS の講義一覧が読めませんでした。")
-        opened, skipped = pick_courses(courses, None if full else active, keep)
+        support = {c["course_id"] for c in _unique_courses(courses) if LEARNING_SUPPORT in c["name"]}
+        opened, skipped = pick_courses([c for c in courses if c.get("course_id") not in support],
+                                       None if full else active, keep)
+        if include_learning_support and support:
+            wanted = support | {c["course_id"] for c in opened}
+            opened = [c for c in _unique_courses(courses) if c["course_id"] in wanted]
         items: list[dict] = []
         open_courses = []
+        self._crawled_at = _monotonic()
         for info in opened:
-            page = await self._course_page(info)
+            page = await self._course_page(info, reuse=True)
+            self._crawled_at = min(self._crawled_at, self._pages[info["course_id"]][1])
             found = course_assignments(page, info)
             # 公開中の未完了課題がある間は、期限が過ぎても次回の巡回対象に残す。
             if found:
@@ -892,14 +1059,33 @@ class Lms:
             "active_quarters": sorted(active) if active else None,
             "courses_checked": len(opened),
             "courses_skipped": len(skipped),
+            "learning_support_checked": include_learning_support,
         }
         return items
 
-    async def _course_page(self, info: dict) -> dict:
-        """講義の画面を直接取って解析する(ブラウザの画面は切り替えない)。"""
-        html, _ = await self._request("POST", "/lms/homeHoml/linkKougi",
-                                      form={"kougiId": info["course_id"], "groupId": ""})
+    async def _link_course(self, course_id: str) -> str:
+        """講義の画面を開いて HTML を返す(ブラウザの画面は切り替えない)。"""
+        self._at_course = None
+        html, _ = await self._request("POST", COURSE_PATH, form={"kougiId": course_id, "groupId": ""})
+        self._at_course = (self._current_sid(), course_id, html, _monotonic())
+        return html
+
+    def _still_at(self, course_id: str) -> str | None:
+        """今のセッションで最後に開いた講義が course_id で、取ってから間もなければ、その画面の HTML。"""
+        at = self._at_course
+        if at and at[:2] == (self._current_sid(), course_id) and _monotonic() - at[3] < assignments_cache_seconds():
+            return at[2]
+        return None
+
+    async def _course_page(self, info: dict, reuse: bool = False) -> dict:
+        """講義の画面を取って解析する。reuse=True なら、少し前(課題一覧の控えと同じ秒数以内)に取った画面を使う。"""
+        cid = info["course_id"]
+        kept = self._pages.get(cid)
+        if reuse and kept and _monotonic() - kept[1] < assignments_cache_seconds():
+            return copy.deepcopy(kept[0])
+        html = await self._link_course(cid)
         page = parse_course_page(html)
+        self._pages[cid] = (copy.deepcopy(page), _monotonic())
         for lesson in page["lessons"]:
             for mat in lesson["materials"]:
                 if mat.get("material_id"):
@@ -923,7 +1109,7 @@ class Lms:
             opened, _ = pick_courses(courses, (active_quarters(dates, day) if dates else None) or None,
                                      set(keep) if isinstance(keep, list) else set())
             return [({**info, "days": {c["day"] for c in courses if c.get("course_id") == info["course_id"]}},
-                     await self._course_page(info)) for info in opened if LEARNING_SUPPORT not in info["name"]]
+                     await self._course_page(info, reuse=True)) for info in opened if LEARNING_SUPPORT not in info["name"]]
         return await self.portal._run(op)
 
     async def save_day(self, day: date, weekday: str, download_dir: Path, budget_s: float) -> dict:
@@ -1053,7 +1239,7 @@ class Lms:
                     except LoginRequired:
                         raise
                     except PortalError:
-                        if attempt == 0 and self._cached_sid() is None:
+                        if attempt == 0 and self._current_sid() is None:
                             continue  # セッション切れ。新しいセッションで infrInfl/ から組み直す
                         raise
                     data = parse_notice_list(html)
@@ -1101,8 +1287,8 @@ class Lms:
         return page, await self._goto(page, "/lms/homeHoml/", ".lms-card")
 
     async def _fetch_courses(self) -> list[dict]:
-        # すでに SID があれば直接 HTTP で取る(ブラウザ画面を切り替えずに済む)
-        if not self._cached_sid():
+        # すでにセッションがあれば直接 HTTP で取る(ブラウザ画面を切り替えずに済む)
+        if not self._current_sid():
             page = await self._sso_login()
             if "homeHoml" in page.url:
                 try:
@@ -1115,6 +1301,9 @@ class Lms:
                     return items
         html, _ = await self._request("GET", "/lms/homeHoml/doIndex")
         items = parse_courses(html)
+        if not items and self._kept is not None:
+            self._forget_session()  # 控えたセッションで講義が1つも読めないのはおかしいので、ログインし直して確かめる
+            return await self._fetch_courses()
         self._courses_cache = (items, self.portal._started_at)
         return items
 
@@ -1165,28 +1354,39 @@ class Lms:
     async def _material_http(self, info: dict, material_id: str, pattern: str) -> tuple[str, str] | None:
         """講義の画面と教材の画面を、ブラウザを動かさずに直接 HTTP で取る(画面の kyozaiTitleLink と同じフォームを送る)。
         教材がこの講義にあれば (教材の画面の HTML, 種類)、なければ None。開かない種類なら PortalError。"""
-        course_form = {"kougiId": info["course_id"], "groupId": ""}
-        for attempt in range(2):
-            chtml, _ = await self._request("POST", "/lms/homeHoml/linkKougi", form=course_form)
+        chtml = self._still_at(info["course_id"])  # 同じ講義の教材を続けて開くときは、講義の画面を開き直さない
+        opened = 0
+        while opened < 2:
+            reused = chtml is not None
+            if not reused:
+                opened += 1
+                chtml = await self._link_course(info["course_id"])
             m = re.search(pattern, chtml)
             if not m:
+                if reused:
+                    chtml = None  # 控えの後に公開されたのかもしれない。開き直して確かめる
+                    continue
                 return None
             self._course_html = chtml
             self._course_of[material_id] = info["course_id"]
             kind = m.group(1)
             if kind not in OPENABLE_TYPES:
                 raise _not_openable(material_id, kind)
+            self._pages.pop(info["course_id"], None)  # 開くと「参照済」などに変わるので、控えの画面は使わない
+            chtml = None
             try:
-                html, _ = await self._request("POST", "/lms/corsColl/linkKyozaiTitle", relogin=False, form={
+                html, _ = await self._request("POST", MATERIAL_PATH, relogin=False, form={
                     "jyugyoHiddenId": "", "kyozaiId": material_id, "kyozaiSyCdHidden": kind,
                     "teijiKikanGaiHyojiData": "", "pankuzuHantei": "",
                 })
             except PortalError:
-                if attempt == 0 and self._cached_sid() is None:
+                if reused or (opened < 2 and self._current_sid() is None):
                     continue  # 途中でセッションが切れた。講義の画面からやり直す
                 raise
             marker = MATERIAL_FORMS.get(kind)
             if marker and f'id="{marker}"' not in html:
+                if reused:
+                    continue
                 raise PortalError("Ku-LMS の教材の画面を直接読めませんでした。")
             if kind == "02":
                 html = report_page_from_raw(html)
@@ -1195,11 +1395,12 @@ class Lms:
             return html, kind
         raise PortalError("Ku-LMS のセッションが続けて切れたため、教材を開けませんでした。")
 
-    async def _open_material(self, material_id: str, course: str | None,
-                             browser: bool = False) -> tuple[Page | None, str, str]:
+    async def _open_material(self, material_id: str, course: str | None, browser: bool = False,
+                             kinds: tuple[str, ...] = OPENABLE_TYPES) -> tuple[Page | None, str, str]:
         """教材を開く。course があれば講義の画面から、なければ課題一覧(未済のレポートなど)から開く。
         講義が分かれば、まずブラウザを動かさずに直接 HTTP で開く(このとき返す Page は None)。
-        browser=True(レポートの提出)か、直接開けない画面なら、ブラウザで画面をたどって開く。"""
+        browser=True(レポートの提出・テスト)か、直接開けない画面なら、ブラウザで画面をたどって開く。
+        kinds 以外の種類の教材は開かない。"""
         if not re.fullmatch(r"[A-Z]{3}\d{10,}", material_id or ""):
             raise PortalError("material_id は list_lms_materials / list_lms_assignments の material_id(例: SRY0000002550556)を指定してください。")
         self._course_html = None
@@ -1227,6 +1428,7 @@ class Lms:
                         raise PortalError(f"{material_id} はこの講義の教材にないか、公開が終わっていて開けません。")
                     known = None  # 覚えていた講義にはなかった。課題一覧から開く
                 self._course_html = None
+        self._pages.clear()  # ここからはブラウザで開く。教材の状況が変わるので、控えの画面は使わない
         if known:
             try:
                 page, src, info = await self._open_course(known)
@@ -1250,7 +1452,9 @@ class Lms:
             hint = "" if course else "資料や提出済みのレポートは course(講義名か講義 ID)も指定してください。"
             raise PortalError(f"{material_id} は{where}にないか、公開が終わっていて開けません。{hint}")
         kind = m.group(1)
-        if kind not in OPENABLE_TYPES:
+        if kind not in kinds:
+            if kind in OPENABLE_TYPES:
+                raise _NotOpenable(f"{material_id} は{MATERIAL_TYPES[kind]}です。{MATERIAL_TYPES[kinds[0]]}の material_id を指定してください。")
             raise _not_openable(material_id, kind)
         html = await self._eval_nav(page, f"kyozaiTitleLink('{material_id}','{kind}')", "yozaiTitle")
         return page, html, kind
@@ -1267,9 +1471,8 @@ class Lms:
             action = "downloadOffice" if item.get("office") else "downloadImage"
         if not sid:
             raise PortalError("Ku-LMS のセッションが切れたため、ファイルを取り出せませんでした。もう一度開いてください。")
-        page = await self.portal._start()
-        resp = await page.context.request.post(f"{BASE}/lms/srcsSrcl/{action};SID={sid}", form=fields,
-                                               timeout=NAV_TIMEOUT_MS * 4)
+        http = await self._sender(sid)
+        resp = await http.post(f"{BASE}/lms/srcsSrcl/{action};SID={sid}", form=fields, timeout=NAV_TIMEOUT_MS * 4)
         ctype = resp.headers.get("content-type", "")
         if not resp.ok or ctype.startswith("text/html"):
             raise PortalError(f"「{item['name']}」をダウンロードできませんでした(HTTP {resp.status}, {ctype or '種類不明'})。")
@@ -1295,8 +1498,8 @@ class Lms:
                     if len(data["items"]) > 1:
                         dest = dest / safe_name(data["title"], material_id)
                     # 直接 HTTP で開いたときはブラウザの画面がないので、今のセッション ID でファイルを取り出す
-                    sid = self._sid(page) if page is not None else self._cached_sid()
-                    drive = Drive(page or await self.portal._start())
+                    sid = self._sid(page) if page is not None else self._current_sid()
+                    drive: Drive | None = None  # Google ドライブのリンクがあるときだけ、ブラウザを用意する
                     login: LoginRequired | None = None
                     for item in data["items"]:
                         try:
@@ -1305,6 +1508,8 @@ class Lms:
                             if item.get("type") in ("file", "reference"):
                                 item["saved"] = [str(await self._download(html, item, dest, sid))]
                             elif item.get("type") == "link" and is_drive_url(item.get("url")):
+                                if drive is None:
+                                    drive = Drive(page or await self.portal._start())
                                 files = await drive.save(item["url"], dest, item["name"])
                                 item["saved"] = [f["path"] for f in files if "path" in f]
                                 if errs := [f"{f['name']}: {f['error']}" for f in files if "error" in f]:
@@ -1328,8 +1533,7 @@ class Lms:
             name, sub = course or "その他", None
             if course and lesson:
                 info = await self._resolve_course(course)
-                chtml, _ = await self._request("POST", "/lms/homeHoml/linkKougi",
-                                               form={"kougiId": info["course_id"], "groupId": ""})
+                chtml = self._still_at(info["course_id"]) or await self._link_course(info["course_id"])
                 name = info["name"]
                 sub = lesson_folder(chtml, lesson=lesson)
                 if sub is None:
@@ -1347,10 +1551,14 @@ class Lms:
 
     async def submit_report(self, material_id: str, course: str | None, files: list[Path], answer: str | None,
                             comment: str | None, commit: bool, keep_existing_files: bool = False,
-                            expected_files: list[str] | None = None) -> dict:
+                            expected_files: list[str] | None = None, expected_state: dict | None = None) -> dict:
         """レポートを提出する。commit=False なら提出画面を読んで内容を確かめるだけ(何も送らない)。
+        commit=True なら、送るファイル(expected_files)と Ku-LMS に出ている内容(expected_state。確認時の _pinned)が
+        確認時のままなのを確かめてから送る。送る前に失敗したときは NotSent を出す。
         ファイルを付けて出し直すときは、前に出したファイルを画面の[クリア]と同じ方法で消してから送る
         (Ku-LMS は前のファイルを残したまま新しいファイルを足すため)。keep_existing_files=True なら残す。"""
+        progress = {"sent": False}
+
         async def op():
             # 確かめるだけなら直接 HTTP で読む。実際に送るときは、これまでどおりブラウザで画面をたどる
             page, html, kind = await self._open_material(material_id, course, browser=commit)
@@ -1384,7 +1592,8 @@ class Lms:
                 "period": info["period"], "status": info["status"], "correction": info["correction"],
                 "files": [{"name": f.name, "path": str(f), "bytes": f.stat().st_size} for f in files],
                 "answer": answer, "comment": comment,
-                "current_answer": info["current_answer"], "existing_files": info["existing_files"],
+                "current_answer": info["current_answer"], "current_comment": info["current_comment"],
+                "existing_files": info["existing_files"],
                 "removed_files": [name for name, _ in existing] if replace else [],
             }
             warnings = []
@@ -1398,16 +1607,24 @@ class Lms:
                 warnings.append(f"状況は「{info['status']}」です。提出すると前の提出内容を訂正(上書き)します(提出後の訂正: {info['correction']})。")
             if warnings:
                 preview["warnings"] = warnings
+            before = report_state(info)
             if not commit:
-                return preview
+                return {**preview, "_pinned": before}
+            if expected_state is None:
+                raise PortalError("確認時の提出状況の情報がありません。")
+            if before != expected_state:
+                labels = {"files": "ファイル", "answer": "回答", "comment": "コメント", "period": "提出期間",
+                          "deadline": "提出期限", "correction": "提出後の訂正可否", "status": "提出状況"}
+                changed = [label for name, label in labels.items() if before[name] != expected_state.get(name)]
+                raise PortalError(f"確認した後で、Ku-LMS に出ている{'・'.join(changed) or '提出内容'}が変わりました。")
             if expected_files is None or len(expected_files) != len(files):
-                raise PortalError("確認時のファイル情報がありません。確認からやり直してください。")
+                raise PortalError("確認時のファイル情報がありません。")
             uploads = []
             for f, expected in zip(files, expected_files):
                 with f.open("rb") as stream:
                     data = stream.read(REPORT_FILE_MAX + 1)
                 if fingerprint_bytes(data) != expected:
-                    raise PortalError(f"確認後に {f.name} の中身が変わったため、提出を中止しました。確認からやり直してください。")
+                    raise PortalError(f"確認後に {f.name} の中身が変わったため、提出を中止しました。")
                 uploads.append({
                     "name": f.name,
                     "mimeType": mimetypes.guess_type(f.name)[0] or "application/octet-stream",
@@ -1423,6 +1640,7 @@ class Lms:
             for i, upload in enumerate(uploads):
                 await page.set_input_files(f"input[name='makeFile[{i}]']", upload)
             # [提出]ボタン(repoSubmit)は確認ダイアログのあとフォームを送るだけなので、同じフォームを直接送る
+            progress["sent"] = True  # ここから先の失敗は、送れているかもしれない
             async with page.expect_navigation(wait_until="domcontentloaded", timeout=NAV_TIMEOUT_MS * 4):
                 await page.evaluate("""() => {
                     const f = document.getElementById('rptc_form');
@@ -1444,19 +1662,39 @@ class Lms:
                     "自動で再送せず、Ku-LMSで提出内容を確認してください。"
                 ),
             )
-            # 提出後の状況を課題一覧(または講義)から開き直して確かめる
+            # 提出後の画面を講義から開き直して、送った内容が出ているかを確かめる
+            where = course or self._course_of.get(material_id) or info["course"]
+            result["status_after"] = None
             try:
-                _, again, _ = await self._open_material(material_id, course or self._course_of.get(material_id)
-                                                        or info["course"])
-                result["status_after"] = parse_report(again)["status"]
-            except Exception as e:  # 提出済みで課題一覧から消えた場合など
-                result["status_after"] = None
+                for wait in (0, VERIFY_WAIT_S):  # 反映が遅れているだけかもしれないので、変わっていなければもう1回だけ見る
+                    await asyncio.sleep(wait)
+                    _, again, _ = await self._open_material(material_id, where)
+                    now = parse_report(again)
+                    submitted, reason = judge_submission(before, now, [f.name for f in files], replace, answer, comment)
+                    if submitted is not False:
+                        break
+            except Exception as e:  # 期限が過ぎて開けなくなった場合など
                 result["status_check"] = f"提出後の状況を確かめられませんでした: {str(e)[:120]}"
+                return result
+            result.update(status_after=now["status"], files_after=now["existing_files"], status_check=reason)
+            if submitted:
+                result.update(submitted=True, submission_result="confirmed")
+                del result["next_step"]
+            elif submitted is False:
+                result.update(submitted=False, submission_result="not_accepted", next_step=(
+                    "提出は受け付けられていないようです。message があれば利用者に伝え、自動で再送せずに、"
+                    "出し直すかどうかを利用者に確かめてから、confirm_token なしで確認からやり直してください。"))
             return result
         if not commit:
             return await self.portal._run(op)
         try:
             return await self.portal._run_once(op)
+        except PortalError as e:
+            if progress["sent"]:
+                raise
+            raise NotSent(f"{e}\nまだ提出していません。confirm_token なしで呼び直して、確認からやり直してください。") from e
         finally:
-            self._assignments_cache = None  # 送ったら(失敗しても)課題の状況が変わり得るので、控えを捨てる
+            # 送ったら(失敗しても)課題の状況が変わり得るので、控えを捨てる
+            self._assignments_cache = self._at_course = None
+            self._pages.clear()
 

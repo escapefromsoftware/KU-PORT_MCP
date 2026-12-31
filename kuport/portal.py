@@ -8,19 +8,26 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import os
 import re
 import shlex
+import struct
 import sys
 import time
 import unicodedata
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import parse_qs, urlencode, urljoin, urlsplit
 
+from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 # ToolError を継承すると、MCP SDK がメッセージをそのままクライアント(Claude)に返す。
 # 普通の例外だと「Error executing tool」だけになり、手動ログインの案内などが伝わらない
 from mcp.server.mcpserver.exceptions import ToolError
-from playwright.async_api import BrowserContext, Page, Playwright, async_playwright
+from playwright.async_api import APIRequestContext, BrowserContext, Page, Playwright, async_playwright
 
 ROOT = Path(__file__).resolve().parent.parent
 # 下の設定を .env にも書けるよう先に読む(すでに環境変数にある値は上書きしない)
@@ -49,10 +56,132 @@ TAKEOVER_TIMEOUT_S = 45
 NAV_TIMEOUT_MS = 30_000
 OTP_TRANSITION_GRACE_S = 5.0
 SCREEN_CODE_RE = re.compile(r"\[([A-Z][a-z]{2}\d{3})\]")
+TOTP_SETUP_URL = "https://slink.secioss.com/user/index.php?app=qrsecret&st=ga"
+AUTH_STAGE_SHORT_WINDOW_S = 10.0
+AUTH_STAGE_SHORT_LIMIT = 3
+AUTH_STAGE_LONG_WINDOW_S = 600.0
+AUTH_STAGE_LONG_LIMIT = 5
+_BASE32_SECRET_RE = re.compile(r"[A-Z2-7]{16,}")
+_SYLLABUS_COURSE_CODE_RE = re.compile(r"\b[A-Z]\d{6,10}\b")
+_PARTIAL_UPDATE_RE = re.compile(r'<update\s+id="([^"]+)">\s*<!\[CDATA\[([\s\S]*?)\]\]>\s*</update>')
+
+
+def _extract_timetable_state(html: str, page_url: str) -> dict | None:
+    """学生時間割表(Kmd008)の送信先・フォーム値・授業コード→シラバスボタン ID を取り出す(KLPF 方式)。"""
+    soup = BeautifulSoup(html, "html.parser")
+    form = soup.find("form", id="funcForm")
+    if form is None:
+        return None
+    action = urljoin(page_url, form.get("action") or "")
+    fields: list[tuple[str, str]] = []
+    for inp in form.find_all(["input", "select", "textarea"]):
+        name = inp.get("name")
+        if not name or inp.has_attr("disabled"):
+            continue
+        if inp.name == "input":
+            kind = (inp.get("type") or "text").lower()
+            if kind in ("submit", "button", "image", "reset", "file"):
+                continue
+            if kind in ("checkbox", "radio") and not inp.has_attr("checked"):
+                continue
+            fields.append((name, inp.get("value", "")))
+        elif inp.name == "select":
+            sel = inp.find("option", selected=True) or inp.find("option")
+            if sel is not None:
+                fields.append((name, sel.get("value", sel.get_text())))
+        else:
+            fields.append((name, inp.get_text()))
+    buttons: dict[str, str] = {}
+    for cell in soup.select("div.jugyo-info"):
+        btn = cell.find("button", attrs={"title": "シラバス照会画面を表示します。"})
+        if btn is None or not btn.get("id"):
+            continue
+        for m in _SYLLABUS_COURSE_CODE_RE.finditer(cell.get_text(" ")):
+            buttons.setdefault(m.group(0), btn["id"])
+    if not action or not buttons:
+        return None
+    # 表示している年度(「2026年度 後期(4Q)」の見出し)
+    legend = next((m for node in soup.select("fieldset legend") if (m := re.search(r"(\d{4})年度", node.get_text()))), None)
+    return {"action": action, "fields": fields, "buttons": buttons, "year": int(legend[1]) if legend else None}
+
+
+def _academic_year_now() -> int:
+    today = datetime.now(timezone(timedelta(hours=9)))
+    return today.year - (today.month < 4)
+
+
+def _parse_partial_updates(xml_text: str) -> list[tuple[str, str]]:
+    return _PARTIAL_UPDATE_RE.findall(xml_text or "")
+
+
+def _merge_partial_fields(fields: list[tuple[str, str]], updates: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    repl: dict[str, str] = {}
+    for uid, content in updates:
+        if "ViewState" in uid:
+            repl["javax.faces.ViewState"] = content.strip()
+        elif "rx-token" in content:
+            s = BeautifulSoup(content, "html.parser")
+            for inp in s.find_all("input", attrs={"name": True}):
+                repl[inp["name"]] = inp.get("value", "")
+    if not repl:
+        return list(fields)
+    return [(k, repl.get(k, v)) for k, v in fields]
+
+
+def _wrap_syllabus_panel(panel_html: str) -> str:
+    return (
+        '<div id="pkx02301:dialog" role="dialog" aria-hidden="false">'
+        '<span class="ui-dialog-title">シラバス照会</span>'
+        f"{panel_html}</div>"
+    )
+
+
+def normalize_totp_secret(raw: str | None) -> str:
+    """Base32 の TOTP 秘密鍵、または otpauth://totp/... URI を正規化して返す。不正なら空文字。"""
+    if not isinstance(raw, str):
+        return ""
+    text = raw.strip()
+    if not text:
+        return ""
+    if text.lower().startswith("otpauth://"):
+        try:
+            parts = urlsplit(text)
+        except ValueError:
+            return ""
+        if parts.scheme.lower() != "otpauth" or parts.netloc.lower() != "totp":
+            return ""
+        secrets = parse_qs(parts.query).get("secret")
+        text = secrets[0] if secrets else ""
+    cleaned = re.sub(r"[\s=-]+", "", text).upper()
+    return cleaned if _BASE32_SECRET_RE.fullmatch(cleaned) else ""
+
+
+def generate_totp(secret: str, *, period: int = 30, digits: int = 6, now: float | None = None) -> str | None:
+    """RFC 6238(HMAC-SHA1)の TOTP コードを生成する。秘密鍵が不正なら None。"""
+    normalized = normalize_totp_secret(secret)
+    if not normalized or period <= 0 or digits <= 0:
+        return None
+    pad_len = (-len(normalized)) % 8
+    try:
+        key = base64.b32decode(normalized + ("=" * pad_len), casefold=True)
+    except Exception:
+        return None
+    if not key:
+        return None
+    ts = time.time() if now is None else now
+    counter = int(ts // period)
+    digest = hmac.new(key, struct.pack(">Q", counter), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    binary = struct.unpack(">I", digest[offset:offset + 4])[0] & 0x7FFFFFFF
+    return f"{binary % (10 ** digits):0{digits}d}"
 
 
 class PortalError(ToolError):
     """ポータル操作の失敗。メッセージはそのまま Claude に返すので、利用者がやるべきことを書く。"""
+
+
+class NotSent(PortalError):
+    """確定のボタンを押す前に止まった(か、受け付けられなかったことが確実な)失敗。何も確定していないので、確認からすぐやり直せる。"""
 
 
 class LoginRequired(PortalError):
@@ -142,6 +271,10 @@ class Portal:
         self.url = os.getenv("PORTAL_URL") or ""
         self.user_id = os.getenv("KUPORT_ID") or ""
         self.password = os.getenv("KUPORT_PASSWORD") or ""
+        self.totp_secret = normalize_totp_secret(os.getenv("KUPORT_TOTP_SECRET"))
+        self._auth_attempts: dict[str, list[float]] = {}
+        self._auth_blocked_reason: str | None = None
+        self._timetable_state: tuple[float, dict] | None = None
         # デバッグ時は KUPORT_HEADLESS=0 にするとブラウザが見える
         self.headless = os.getenv("KUPORT_HEADLESS", "1") != "0"
         # 最後の操作からこの秒数だけ使われなければ Edge を閉じ、プロファイルを手放す(capture.py や他のクライアントが使えるように)。
@@ -157,6 +290,9 @@ class Portal:
         self._pw: Playwright | None = None
         self._ctx: BrowserContext | None = None
         self._page: Page | None = None
+        self._http_open = False  # ブラウザなしの HTTP(http_context)を使っているか
+        # 閉じる直前に呼ぶ async 関数(Ku-LMS が、開き直さずに済むようセッションを控えておくのに使う)
+        self.before_close: list = []
 
     # ------------------------------------------------------------------ 起動・終了
 
@@ -169,12 +305,26 @@ class Portal:
             self._pw = await async_playwright().start()
         self._ctx = await self._launch()
         self._started_at = time.time()
-        self._last_used = asyncio.get_running_loop().time()
-        if self._watch_task is None or self._watch_task.done():
-            self._watch_task = asyncio.create_task(self._watch())
+        self._ensure_watch()
         self._page = self._ctx.pages[0] if self._ctx.pages else await self._ctx.new_page()
         self._page.set_default_timeout(NAV_TIMEOUT_MS)
         return self._page
+
+    def _ensure_watch(self) -> None:
+        self._last_used = asyncio.get_running_loop().time()
+        if self._watch_task is None or self._watch_task.done():
+            self._watch_task = asyncio.create_task(self._watch())
+
+    async def http_context(self, cookies: list[dict], user_agent: str) -> APIRequestContext:
+        """ブラウザを起動せず(プロファイルも使わず)に、渡した Cookie で HTTP だけを送る入れ物を作る。
+        ブラウザと同じく、しばらく使われなければ _watch が閉じる。"""
+        if self._pw is None:
+            self._pw = await async_playwright().start()
+        http = await self._pw.request.new_context(
+            storage_state={"cookies": cookies, "origins": []}, user_agent=user_agent)
+        self._http_open = True
+        self._ensure_watch()
+        return http
 
     async def _launch(self) -> BrowserContext:
         """Edge を起動する。プロファイルが使用中なら、使っている側に解放を依頼して起動をやり直す。"""
@@ -227,20 +377,30 @@ class Portal:
     def _idle(self) -> bool:
         return self.idle_seconds >= 0 and asyncio.get_running_loop().time() - self._last_used >= self.idle_seconds
 
+    def _should_close(self) -> bool:
+        if self._ctx is not None:
+            return self._idle() or self._release_requested()
+        return self._http_open and self._idle()  # プロファイルは使っていないので、解放の依頼は関係ない
+
     async def _watch(self) -> None:
-        """Edge を開いている間、1秒ごとに「しばらく使われていない」「他から解放を頼まれた」を確認し、該当すれば閉じる。
-        操作中はロックが空くまで待つので、実行中のツールを途中で止めることはない。"""
-        while self._ctx is not None:
+        """Edge(か、ブラウザなしの HTTP)を開いている間、1秒ごとに「しばらく使われていない」「他から解放を頼まれた」を
+        確認し、該当すれば閉じる。操作中はロックが空くまで待つので、実行中のツールを途中で止めることはない。"""
+        while self._ctx is not None or self._http_open:
             await asyncio.sleep(1)
-            if self._ctx is None or not (self._idle() or self._release_requested()):
+            if not self._should_close():
                 continue
             async with self._lock:
                 # ロック待ちの間に操作があれば _last_used が新しくなっているので、条件を確認し直す
-                if self._ctx is not None and (self._idle() or self._release_requested()):
+                if self._should_close():
                     await self.close()
 
     async def close(self) -> None:
         """Edge と Playwright を閉じ、保持している参照を空にする(途中で失敗しても参照は必ず空にする)。"""
+        for hook in getattr(self, "before_close", ()):
+            try:
+                await asyncio.wait_for(hook(), 3)
+            except Exception:
+                pass  # 控えを取れなくても、次に使うときログインし直すだけ
         try:
             if self._ctx:
                 try:
@@ -254,6 +414,8 @@ class Portal:
                     pass
         finally:
             self._pw = self._ctx = self._page = None
+            self._http_open = False
+            self._timetable_state = None
 
     # ------------------------------------------------------------------ 共通ヘルパー
 
@@ -420,8 +582,46 @@ class Portal:
                     return False
             await asyncio.sleep(min(0.1, max(0, deadline - loop.time())))
 
+    def reload_credentials(self) -> None:
+        """`.env` を読み直し、統合認証の ID・パスワード・TOTP 秘密鍵を更新してロックを解除する。"""
+        load_dotenv(ROOT / ".env", override=True)
+        self.url = os.getenv("PORTAL_URL") or ""
+        self.user_id = os.getenv("KUPORT_ID") or ""
+        self.password = os.getenv("KUPORT_PASSWORD") or ""
+        self.totp_secret = normalize_totp_secret(os.getenv("KUPORT_TOTP_SECRET"))
+        self.reset_auth_lock()
+
+    def reset_auth_lock(self) -> None:
+        """自動ログインの再送上限停止状態を解除する。"""
+        self._auth_attempts = {}
+        self._auth_blocked_reason = None
+
+    def _claim_auth_attempt(self, stage: str, *, now: float | None = None) -> None:
+        """認証段階ごとの送信回数を制限する(KLPF 方式: 10秒で3回超・10分で5回超で停止)。"""
+        blocked = getattr(self, "_auth_blocked_reason", None)
+        if blocked:
+            raise LoginRequired(blocked)
+        ts = time.time() if now is None else now
+        attempts_map = self.__dict__.setdefault("_auth_attempts", {})
+        history = [t for t in attempts_map.get(stage, []) if isinstance(t, (int, float)) and t <= ts and ts - t < AUTH_STAGE_LONG_WINDOW_S]
+        short_count = sum(1 for t in history if ts - t < AUTH_STAGE_SHORT_WINDOW_S)
+        if short_count >= AUTH_STAGE_SHORT_LIMIT or len(history) >= AUTH_STAGE_LONG_LIMIT:
+            reason = "自動ログインの再送上限に達したため停止しました。ID・パスワード・TOTP 秘密鍵を確認してから解除してください。"
+            self._auth_blocked_reason = reason
+            attempts_map[stage] = history
+            raise LoginRequired(reason)
+        history.append(ts)
+        attempts_map[stage] = history
+
+    def _clear_auth_attempts(self) -> None:
+        self._auth_attempts = {}
+        self._auth_blocked_reason = None
+
     async def _login(self, page: Page) -> None:
-        """統合認証(SECIOSS)でユーザー名 → パスワードを入力する。ワンタイムパスワードが出たら手動に回す。"""
+        """統合認証(SECIOSS)でユーザー名 → パスワード → TOTP(設定時)を入力する。ワンタイムパスワード未設定なら手動に回す。"""
+        blocked = getattr(self, "_auth_blocked_reason", None)
+        if blocked:
+            raise LoginRequired(blocked)
         manual = manual_login_instructions()
         if not (self.user_id and self.password):
             raise LoginRequired(
@@ -431,41 +631,98 @@ class Portal:
 
         loop = asyncio.get_running_loop()
         deadline = loop.time() + 60
-        user_done = pass_done = False
+        user_done = pass_done = otp_done = False
         reopened = 0
         while loop.time() < deadline:
             if await self._is_portal(page):
+                self._clear_auth_attempts()
                 return
             # 古いログイン状態が残っていると、認証サイトはタイムアウトのページ(timeout.cgi)を出して、その状態を消す。
             # このページには入力欄がないので、ポータルを開き直してログイン画面に進む
             if "timeout.cgi" in page.url and reopened < 2:
+                self._claim_auth_attempt("sso-timeout")
                 reopened += 1
                 try:
                     await page.goto(self.url, wait_until="domcontentloaded")
                 except Exception:
                     pass  # 画面遷移中の一時的なエラーは無視して次のループで再確認
                 continue
+            if "ku-port" in page.url:
+                try:
+                    btns = page.locator("button:visible")
+                    btn_count = await btns.count()
+                    for idx in range(min(btn_count, 10)):
+                        b = btns.nth(idx)
+                        label = re.sub(r"\s+", " ", (await b.inner_text()) or "").strip()
+                        if label == "ログイン" or "再ログインはこちら" in label:
+                            self._claim_auth_attempt("kuport-entry")
+                            await b.click()
+                            await asyncio.sleep(0.2)
+                            break
+                except LoginRequired:
+                    raise
+                except Exception:
+                    pass
             if await self._otp_required(page):
+                secret = normalize_totp_secret(getattr(self, "totp_secret", ""))
+                if secret and not otp_done:
+                    otp_box = page.locator(
+                        "input#password_input.onetime_input:visible, "
+                        "input[autocomplete='one-time-code']:visible, "
+                        "input[name*='otp' i]:visible, input[id*='otp' i]:visible"
+                    )
+                    try:
+                        has_box = await otp_box.count() > 0
+                    except Exception:
+                        has_box = False
+                    code = generate_totp(secret) if has_box else None
+                    if code and has_box:
+                        self._claim_auth_attempt("otp")
+                        await otp_box.first.fill(code)
+                        for evt in ("input", "change"):
+                            try:
+                                await otp_box.first.dispatch_event(evt)
+                            except Exception:
+                                pass
+                        remember = page.locator("input#remember[name='remember']")
+                        try:
+                            if await remember.count() and not await remember.first.is_checked():
+                                await remember.first.click()
+                        except Exception:
+                            pass
+                        submit_btn = page.locator("#login_button:enabled")
+                        try:
+                            if await submit_btn.count():
+                                await submit_btn.first.click()
+                            else:
+                                await otp_box.first.press("Enter")
+                        except Exception:
+                            await otp_box.first.press("Enter")
+                        otp_done = True
+                        await asyncio.sleep(0.3)
+                        continue
                 raise LoginRequired("ワンタイムパスワード(多要素認証)が必要です。" + manual)
             try:
-                user = page.locator("#username_input:visible")
+                user = page.locator("#username_input:visible, input[name='username']:visible")
                 pw = page.locator("input[type='password']:visible")
                 if not user_done and await user.count():
-                    await user.fill(self.user_id)
+                    self._claim_auth_attempt("username")
+                    await user.first.fill(self.user_id)
                     # 「次へ」ボタンは入力欄の change イベントで有効になる作りなので、明示的に発火させる
-                    await user.dispatch_event("change")
+                    await user.first.dispatch_event("change")
                     await page.locator("#login_button:enabled").click()
                     user_done = True
                 elif not pass_done and await pw.count():
+                    self._claim_auth_attempt("password")
                     await pw.first.fill(self.password)
                     await pw.first.dispatch_event("change")
                     await pw.first.press("Enter")
                     pass_done = True
-                elif pass_done and "secioss" in page.url:
-                    # パスワード送信後も認証画面のまま → エラー表示があれば失敗とみなす
+                elif (pass_done or otp_done) and "secioss" in page.url:
+                    # パスワード/OTP 送信後も認証画面のまま → エラー表示があれば失敗とみなす
                     body = await page.locator("body").inner_text()
-                    if re.search(r"(正しくありません|失敗|エラー|invalid)", body, re.I):
-                        raise LoginRequired("自動ログインに失敗しました(ID/パスワードを確認してください)。" + manual)
+                    if re.search(r"(正しくありません|失敗|エラー|invalid|一致しません)", body, re.I):
+                        raise LoginRequired("自動ログインに失敗しました(ID/パスワード/TOTP 秘密鍵を確認してください)。" + manual)
             except LoginRequired:
                 raise
             except Exception:
@@ -569,6 +826,18 @@ class Portal:
             finally:
                 self._last_used = asyncio.get_running_loop().time()
 
+    async def _run_commit(self, op, progress: dict):
+        """_run_once と同じだが、確定のボタンを押す前(progress["sent"] が True になる前)の失敗は NotSent にする。
+        op は、ボタンを押す直前に progress["sent"] = True とすること。"""
+        try:
+            return await self._run_once(op)
+        except NotSent:
+            raise
+        except PortalError as e:
+            if progress["sent"]:
+                raise
+            raise NotSent(f"{e}\nまだ確定していません。confirm_token なしで呼び直して、確認からやり直してください。") from e
+
     async def open_sso(self, url: str, host: str) -> Page:
         """統合認証(SECIOSS)でログインする学内サイトの url を開く。SECIOSS にログインしていなければ、
         Ku-Port のトップを開いて自動ログインしてから開き直す。host はログイン後にいるはずのホスト名。"""
@@ -651,6 +920,25 @@ class Portal:
         await asyncio.sleep(0.1)
         await self._wait_ajax_idle(page, 5_000)
 
+    async def _fill_year(self, page: Page, input_id: str, year: int) -> None:
+        """年度の欄(PrimeFaces の Spinner)に、キー入力で入れる。Spinner は打鍵のときに値を覚え、欄を離れると
+        覚えている値に書き戻すので、_fill のように値だけを書き換えると、検索するときに元の年度に戻ってしまう。"""
+        box = page.locator(f"[id='{input_id}']")
+        if await box.input_value() == str(year):
+            return
+        await box.select_text()
+        await box.press_sequentially(str(year))
+        await box.press("Tab")
+        await asyncio.sleep(0.2)  # change の Ajax は 0.1 秒遅れて始まる
+        await self._wait_ajax_idle(page, 5_000)
+        await self._check_year(page, input_id, year)
+
+    async def _check_year(self, page: Page, input_id: str, year: int) -> None:
+        """年度の欄が year のままか(違う年度の内容を、頼まれた年度のものとして返さないため)。"""
+        shown = await page.locator(f"[id='{input_id}']").input_value()
+        if shown != str(year):
+            raise PortalError(f"年度を {year} にできませんでした(画面の年度: {shown or '空'})。指定できない年度の可能性があります。")
+
     async def _submit(self, page: Page, button_id: str) -> str:
         """検索・表示ボタンを押し、Ajax の応答と画面の書き換えを待って HTML を返す。"""
         button = page.locator(f"[id='{button_id}']")
@@ -676,17 +964,28 @@ class Portal:
             return await self._content(await self._goto_top())
         return await self._run(op)
 
+    def _remember_timetable_state(self, html: str, page_url: str) -> dict | None:
+        state = _extract_timetable_state(html, page_url)
+        # 授業のない時間割に切り替えたときは、前の画面のフォームを使わないように忘れる
+        self._timetable_state = None if state is None else (getattr(self, "_started_at", 0.0), state)
+        return state
+
     async def timetable(self, year: int | None = None, term: str | None = None) -> str:
         """学生時間割表。year(例: 2026)・term(例: 前期(1Q)/後期(4Q)/すべて対象)を指定すると切り替えて表示する。"""
         async def op():
             page = await self._open_menu("学生時間割表", "Kmd008")
             if year is None and term is None:
-                return await self._content(page)
-            if year is not None:
-                await self._fill(page, "funcForm:nendo_input", str(year))
-            if term is not None:
-                await self._select(page, "funcForm:gakki_input", term)
-            return await self._submit(page, "funcForm:search")
+                html = await self._content(page)
+            else:
+                if year is not None:
+                    await self._fill_year(page, "funcForm:nendo_input", year)
+                if term is not None:
+                    await self._select(page, "funcForm:gakki_input", term)
+                html = await self._submit(page, "funcForm:search")
+                if year is not None:
+                    await self._check_year(page, "funcForm:nendo_input", year)
+            self._remember_timetable_state(html, page.url)
+            return html
         return await self._run(op)
 
     async def _grades_step(self, code: str, page: Page | None = None) -> Page:
@@ -977,15 +1276,75 @@ class Portal:
 
     # ---- シラバス
 
+    async def _syllabus_via_direct_post(self, page: Page, code: str) -> str | None:
+        """控えた時間割フォーム状態を使い、JSF 部分 POST でシラバスダイアログを直接取得する(約 0.3 秒)。"""
+        cached = getattr(self, "_timetable_state", None)
+        if not cached or cached[0] != getattr(self, "_started_at", 0.0):
+            return None
+        state = cached[1]
+        btn_id = state["buttons"].get(code)
+        if not btn_id:
+            return None
+        strip_keys = {
+            "javax.faces.partial.ajax", "javax.faces.source",
+            "javax.faces.partial.execute", "javax.faces.partial.render", btn_id,
+        }
+        body_fields = [(k, v) for k, v in state["fields"] if k not in strip_keys]
+        body_fields.extend([
+            ("javax.faces.partial.ajax", "true"),
+            ("javax.faces.source", btn_id),
+            ("javax.faces.partial.execute", btn_id),
+            ("javax.faces.partial.render", "@none"),
+            (btn_id, btn_id),
+        ])
+        resp = await page.context.request.post(
+            state["action"],
+            data=urlencode(body_fields),
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded;charset=UTF-8",
+                "Faces-Request": "partial/ajax",
+                "X-Requested-With": "XMLHttpRequest",
+            },
+            timeout=NAV_TIMEOUT_MS,
+        )
+        if resp.status != 200:
+            self._timetable_state = None
+            return None
+        xml_text = await resp.text()
+        if LOGGED_OUT_TEXT in xml_text:
+            self._timetable_state = None
+            raise SessionLost("ポータルから自動ログアウトされました。")
+        updates = _parse_partial_updates(xml_text)
+        state["fields"] = _merge_partial_fields(state["fields"], updates)
+        panel = next((c for uid, c in updates if uid == "pkx02301:dialogPanel"), "")
+        return _wrap_syllabus_panel(panel) if panel.strip() else None
+
     async def syllabus(self, course_code: str, name: str | None = None, year: int | None = None) -> str:
         """授業コード(例: A1234567)のシラバスを開いた HTML を返す。
 
-        まず今学期の時間割から探し、なければシラバス検索(year 年度の全学期)で探す。name は授業名の一部。
+        まず控えた時間割フォームへの直接 AJAX POST(高速)を試し、なければ時間割画面・シラバス検索にフォールバックする。
+        year を指定したときは、時間割がその年度のものである場合だけ時間割から開く(同じ授業コードでも年度で内容が違うため)。
         """
         code = course_code.strip()
 
+        def year_matches(state: dict | None) -> bool:
+            return year is None or (state or {}).get("year") == year
+
         async def from_timetable():
-            page = await self._open_menu("学生時間割表", "Kmd008")
+            page = await self._start()
+            if not (await self._is_portal(page) and await self._has_screen(page, "Kmd008") and not await self._logged_out()):
+                page = await self._open_menu("学生時間割表", "Kmd008")
+            state = self._remember_timetable_state(await self._content(page), page.url)
+            if not year_matches(state):
+                return None
+            try:
+                direct = await self._syllabus_via_direct_post(page, code)
+                if direct:
+                    return direct
+            except (SessionLost, LoginRequired):
+                raise
+            except Exception:
+                self._timetable_state = None
             cell = page.locator("div.jugyo-info").filter(has_text=code)
             if not await cell.count():
                 return None
@@ -1005,7 +1364,22 @@ class Portal:
             return await self._open_dialog(page, link.first, "pkx02301:dialog")
 
         async def op():
-            return await from_timetable() or await from_search()
+            cached = getattr(self, "_timetable_state", None)
+            in_timetable = cached is not None and year_matches(cached[1])
+            try:
+                if in_timetable:
+                    page = await self._start()
+                    direct = await self._syllabus_via_direct_post(page, code)
+                    if direct:
+                        return direct
+            except (SessionLost, LoginRequired):
+                raise
+            except Exception:
+                self._timetable_state = None
+            # 時間割の画面は今年度のものが開くので、ほかの年度を指定されたときは開かずに検索する
+            if in_timetable or year is None or year == _academic_year_now():
+                return await from_timetable() or await from_search()
+            return await from_search()
         return await self._run(op)
 
     async def _syllabus_search_page(
@@ -1020,10 +1394,12 @@ class Portal:
         if keyword:
             await self._fill(page, "funcForm:keyword", keyword)
         if year is not None:
-            await self._fill(page, "funcForm:kaikoNendo_input", str(year))
+            await self._fill_year(page, "funcForm:kaikoNendo_input", year)
         if term:
             await self._select(page, "funcForm:kaikoGakki_input", term)
         await self._submit(page, "funcForm:search")
+        if year is not None:
+            await self._check_year(page, "funcForm:kaikoNendo_input", year)
         return page
 
     async def syllabus_search(

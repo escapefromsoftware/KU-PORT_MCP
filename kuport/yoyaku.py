@@ -412,9 +412,14 @@ class Reservations:
     async def bus_bookings(self) -> list[dict]:
         return await self.portal._run(self._bus_bookings)
 
-    async def bus_book(self, route: str, day: Date, time: str, commit: bool) -> dict:
-        """便を予約する。commit=False なら最終確認画面まで進んで内容を返すだけ(確定ボタンは押さない)。"""
+    async def bus_book(self, route: str, day: Date, time: str, commit: bool, expected: dict | None = None) -> dict:
+        """便を予約する。commit=False なら最終確認画面まで進んで内容を返すだけ(確定ボタンは押さない)。
+        expected は確認段階で返した便(_pinned)。確定時は、同じ時刻の別の便ではなく、必ずその便を選ぶ。"""
+        progress = {"sent": False}
+
         async def op():
+            if commit and expected is None:
+                raise PortalError("確認時の便の情報がありません。")
             # 同じ日の同じ行先は1便しか予約できない
             for b in await self._bus_bookings():
                 if not b["cancelled"] and b["date"] == day.isoformat() and b["route"] == route:
@@ -427,6 +432,10 @@ class Reservations:
             if not same_time:
                 times = ", ".join(s["time"] for s in data["services"])
                 raise PortalError(f"{day.isoformat()} の {route} に {time} 発の便はありません。発車時刻: {times}")
+            if expected is not None:
+                same_time = [s for s in same_time if [s["name"], s["stop"]] == expected["service"]]
+                if not same_time:
+                    raise PortalError(f"確認した便({' / '.join(expected['service'])})がなくなったため、予約を中止しました。")
             # 同じ発車時刻の便が複数あれば、空いている最初の便にする
             service = next((s for s in same_time if s["available"]), None)
             if service is None:
@@ -455,8 +464,12 @@ class Reservations:
                 raise PortalError(f"確認画面の内容が指定と違うため中止しました: {confirm}")
             preview = {**confirm, "time": time, "seats_left": service["seats"]}
             if not commit:
-                return {"status": "preview", "booking": preview}
+                return {"status": "preview", "booking": preview,
+                        "_pinned": {"service": [service["name"], service["stop"]], "confirm": confirm}}
+            if confirm != expected["confirm"]:
+                raise PortalError(f"確認画面の内容が確認したときと違うため、予約を中止しました(今の内容: {confirm['service']})。")
 
+            progress["sent"] = True
             done_html = None
             try:
                 done_html = await self._click_nav(page, page.locator("button[name='.send']"))
@@ -476,9 +489,11 @@ class Reservations:
                 return _sent_unverified("list_shuttle_bus_bookings", None, reservation_number=number)
             return {"status": "booked", "reservation_number": match["reservation_number"],
                     "booking": {k: v for k, v in match.items() if not k.startswith("_")}}
-        return await (self.portal._run_once(op) if commit else self.portal._run(op))
+        return await (self.portal._run_commit(op, progress) if commit else self.portal._run(op))
 
     async def bus_cancel(self, number: str, commit: bool) -> dict:
+        progress = {"sent": False}
+
         async def op():
             if not number.strip():
                 raise PortalError("予約番号を指定してください。")
@@ -504,6 +519,7 @@ class Reservations:
             if await button.count() != 1:
                 raise PortalError("キャンセルボタンを1つに特定できなかったため中止しました。サイトから操作してください。")
             # キャンセルボタンは確認ダイアログ(confirm)で OK を押すと送信される
+            progress["sent"] = True
             await self._click_accepting_dialog(page, button)
             try:
                 after = next((b for b in await self._bus_bookings() if b["reservation_number"] == number.strip()), None)
@@ -512,7 +528,7 @@ class Reservations:
             if after is None or not after["cancelled"]:
                 return _sent_unverified("list_shuttle_bus_bookings", None, action="キャンセル")
             return {"status": "cancelled", "booking": {k: v for k, v in after.items() if not k.startswith("_")}}
-        return await (self.portal._run_once(op) if commit else self.portal._run(op))
+        return await (self.portal._run_commit(op, progress) if commit else self.portal._run(op))
 
     # ---------------- 学習支援センター
 
@@ -621,9 +637,14 @@ class Reservations:
 
     async def lsc_book(
         self, subject: str, day: Date, time: str, teacher: str, method: str, question: str,
-        students: int, commit: bool,
+        students: int, commit: bool, expected: dict | None = None,
     ) -> dict:
+        """expected は確認段階の入力画面の内容(_pinned)。確定時にこれと違えば中止する(姓だけの指定で、別の教員にならないように)。"""
+        progress = {"sent": False}
+
         async def op():
+            if commit and expected is None:
+                raise PortalError("確認時の予約内容の情報がありません。")
             # 同じ日時にすでに予約があれば中止する(確定後の照会で既存の予約を新しい予約と取り違えないためにも)
             items, _ = await self._lsc_bookings()
             if self._active_lsc(items, day, time):
@@ -657,23 +678,32 @@ class Reservations:
                 raise PortalError(f"人数は {', '.join(confirm['students_options'])} から選んでください。")
             if method not in confirm["method_options"]:
                 raise PortalError(f"指導方法は {', '.join(confirm['method_options'])} から選んでください。")
-            preview = {**{k: v for k, v in confirm.items() if not k.endswith("_options")},
-                       "students": students, "method": method, "question": question}
+            shown = {k: v for k, v in confirm.items() if not k.endswith("_options")}
+            preview = {**shown, "students": students, "method": method, "question": question}
             if not commit:
-                return {"status": "preview", "booking": preview,
+                return {"status": "preview", "booking": preview, "_pinned": shown,
                         "notice": "指導スペースの都合で「対面」が選べないことがあります(サイトの注意書き)。"}
 
+            if shown != expected:
+                raise PortalError(f"入力画面の内容が確認したときと違うため、予約を中止しました(今の内容: {shown['subject']} {shown['teacher']})。")
             await page.select_option("#student_num", label=f"{students}名")
             await page.select_option("#type", label=method)
             await page.fill("#note", question)
+            progress["sent"] = True
             done_html = None
             try:
                 done_html = await self._click_nav(page, page.locator("form button.primary").first)
             except Exception:
                 pass  # 結果は下の予約照会で確かめる(再送はしない)
             if done_html and parse_lsc_confirm(done_html) is not None:
-                # 入力画面に戻された = 入力エラーで予約されていない
-                raise PortalError("予約できませんでした: " + (" / ".join(_errors(_soup(done_html))) or "入力内容を確認してください。"))
+                # 入力画面に戻された = 入力エラーで予約されていない。照会でも予約がないと確かめられたら、すぐやり直せるようにする
+                problem = "予約できませんでした: " + (" / ".join(_errors(_soup(done_html))) or "入力内容を確認してください。")
+                try:
+                    now, _ = await self._lsc_bookings()
+                except Exception:
+                    raise PortalError(problem) from None
+                progress["sent"] = self._active_lsc(now, day, time) is not None
+                raise PortalError(problem)
             done_text = _text(_soup(done_html).select_one("main, .page__inner")) if done_html else ""
             try:
                 after, _ = await self._lsc_bookings()
@@ -682,10 +712,12 @@ class Reservations:
             if self._active_lsc(after, day, time) is None:
                 return {**_sent_unverified("list_learning_support_bookings", None), "booking": preview, "result_page": done_text[:500]}
             return {"status": "booked", "booking": preview, "result_page": done_text[:500]}
-        return await (self.portal._run_once(op) if commit else self.portal._run(op))
+        return await (self.portal._run_commit(op, progress) if commit else self.portal._run(op))
 
     async def lsc_cancel(self, day: Date, time: str, commit: bool, expected: str | None = None) -> dict:
         """expected は確認段階で返した予約の内容(_pinned)。確定時にこれと違えば、別の予約とみなして中止する。"""
+        progress = {"sent": False}
+
         async def op():
             page = await self._open(LSC_LIST)
             items = parse_lsc_bookings(await self.portal._content(page))
@@ -705,7 +737,7 @@ class Reservations:
             if not commit:
                 return {"status": "preview", "booking": public, "_pinned": target["text"]}
             if expected is not None and target["text"] != expected:
-                raise PortalError("この日時の予約の内容が確認したときと変わっているため、キャンセルを中止しました。確認からやり直してください。")
+                raise PortalError("この日時の予約の内容が確認したときと変わっているため、キャンセルを中止しました。")
 
             # 解析したときと同じ並びの n 番目の予約の中にある、ただ1つのキャンセルボタンを押す
             item = page.locator(LSC_ITEM_SELECTOR).nth(target["_index"])
@@ -716,6 +748,7 @@ class Reservations:
             button = item.locator(LSC_CANCEL_SELECTOR)
             if await button.count() != 1:
                 raise PortalError("キャンセルボタンを1つに特定できなかったため中止しました。サイトから操作してください。")
+            progress["sent"] = True
             await self._click_accepting_dialog(page, button)
             try:
                 after = parse_lsc_bookings(await self.portal._content(await self._open(LSC_LIST)))
@@ -725,4 +758,4 @@ class Reservations:
             if self._active_lsc(after, day, time) is None and cancelled is not None:
                 return {"status": "cancelled", "booking": public}
             return {**_sent_unverified("list_learning_support_bookings", None, action="キャンセル"), "booking": public}
-        return await (self.portal._run_once(op) if commit else self.portal._run(op))
+        return await (self.portal._run_commit(op, progress) if commit else self.portal._run(op))
